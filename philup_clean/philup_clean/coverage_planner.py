@@ -6,7 +6,11 @@ import yaml
 import json
 import os
 import math
+from itertools import accumulate
 from scipy.ndimage import binary_erosion
+
+# Half-size of the no-sweep square around home (m).
+HOME_HALF = 0.35
 
 
 class CoveragePlanner(Node):
@@ -48,10 +52,9 @@ class CoveragePlanner(Node):
         ramp_file = self.get_parameter('ramp_file').get_parameter_value().string_value
         waypoint_spacing = self.get_parameter('waypoint_spacing').get_parameter_value().double_value
         min_waypoint_spacing = self.get_parameter('min_waypoint_spacing').get_parameter_value().double_value
-        self.ramp_gap = self.get_parameter('ramp_gap').get_parameter_value().double_value
-        self.ramp_length = self.get_parameter('ramp_length').get_parameter_value().double_value
-        self.ramp_width = self.get_parameter('ramp_width').get_parameter_value().double_value
-        self.interim_returns = max(0, self.get_parameter('interim_returns').get_parameter_value().integer_value)
+        ramp_box = tuple(self.get_parameter(k).get_parameter_value().double_value
+                         for k in ('ramp_gap', 'ramp_length', 'ramp_width'))
+        interim_returns = max(0, self.get_parameter('interim_returns').get_parameter_value().integer_value)
         write_keepout = self.get_parameter('write_keepout_map').get_parameter_value().bool_value
         if not ramp_file:
             raise ValueError('Set ramp_file to the saved map-frame ramp pose JSON')
@@ -67,8 +70,9 @@ class CoveragePlanner(Node):
             self.get_logger().error('No map_path provided')
             return
 
-        waypoints = self.generate_path(map_path, robot_width, clearance, ramp_x, ramp_y,
-                                       ramp_yaw, waypoint_spacing, min_waypoint_spacing)
+        waypoints, zones, keepout = self.generate_path(
+            map_path, robot_width, clearance, ramp_x, ramp_y, ramp_yaw,
+            waypoint_spacing, min_waypoint_spacing, ramp_box, interim_returns)
 
         if output_path:
             out_dir = os.path.dirname(os.path.abspath(output_path))
@@ -79,16 +83,19 @@ class CoveragePlanner(Node):
             # Keep-out polygons for plot_waypoints.py (drawn in red)
             zone_path = os.path.join(out_dir, 'ramp_zone.json')
             with open(zone_path, 'w') as f:
-                json.dump(self.zones, f, indent=2)
+                json.dump(zones, f, indent=2)
             self.get_logger().info(f'Saved ramp keep-out zones to {zone_path}')
         else:
             self.get_logger().warn('No output_path provided')
 
         if write_keepout:
-            self.write_keepout_map(map_path)
+            self.write_keepout_map(map_path, *keepout)
 
     def generate_path(self, map_path, robot_width, clearance, ramp_x, ramp_y, ramp_yaw,
-                      waypoint_spacing=1.0, min_waypoint_spacing=0.1):
+                      waypoint_spacing=1.0, min_waypoint_spacing=0.1,
+                      ramp_box=(0.30, 0.80, 0.45), interim_returns=1):
+        """Returns (waypoints, keep-out zones for the plot, (map data, map
+        meta, ramp mask) for write_keepout_map)."""
         yaml_path = map_path.replace('.pgm', '.yaml')
         with open(yaml_path, 'r') as f:
             meta = yaml.safe_load(f)
@@ -122,20 +129,19 @@ class CoveragePlanner(Node):
         cy, sy_ = math.cos(ramp_yaw), math.sin(ramp_yaw)
         u = (wx - ramp_x) * cy + (wy - ramp_y) * sy_
         v = -(wx - ramp_x) * sy_ + (wy - ramp_y) * cy
-        g, L, W = self.ramp_gap, self.ramp_length, self.ramp_width
+        g, L, W = ramp_box
         ramp_rect = (u >= g) & (u <= g + L) & (np.abs(v) <= W / 2.0)
         # Treat the ramp as an obstacle BEFORE erosion, so the usual clearance
         # is kept from it just like from a wall.
         free_mask = free_mask & ~ramp_rect
-        self._keepout = (data, meta, ramp_rect)
 
         def to_world(pu, pv):
             return [ramp_x + pu * cy - pv * sy_, ramp_y + pu * sy_ + pv * cy]
-        self.zones = {
+        h = HOME_HALF
+        zones = {
             'ramp': [to_world(g, -W / 2), to_world(g + L, -W / 2),
                      to_world(g + L, W / 2), to_world(g, W / 2)],
-            'home': [[ramp_x - 0.35, ramp_y - 0.35], [ramp_x + 0.35, ramp_y - 0.35],
-                     [ramp_x + 0.35, ramp_y + 0.35], [ramp_x - 0.35, ramp_y + 0.35]],
+            'home': [[ramp_x + dx, ramp_y + dy] for dx, dy in ((-h, -h), (h, -h), (h, h), (-h, h))],
         }
 
         # Preserve clearance as a CENTER-to-obstacle distance, with a radius minimum.
@@ -151,7 +157,7 @@ class CoveragePlanner(Node):
         # Exit point: the robot faces the ramp at home, so leave sideways
         # (or backwards) to the nearest safe spot instead of driving ahead.
         exit_pt = self.find_exit(safe_mask, wx, wy, u, v)
-        safe_mask[(abs(wx-ramp_x) <= 0.35) & (abs(wy-ramp_y) <= 0.35)] = False
+        safe_mask[(abs(wx-ramp_x) <= HOME_HALF) & (abs(wy-ramp_y) <= HOME_HALF)] = False
 
         # Align the sweep to the room's long axis (principal axis of the free
         # space) instead of the image grid, so rows run parallel to the walls.
@@ -180,12 +186,10 @@ class CoveragePlanner(Node):
         if exit_pt is not None:
             ex, ey = exit_pt
             # leave home sideways via the exit point; come back the same way
-            leave = [dict(x=ex, y=ey, yaw=math.atan2(ey - ramp_y, ex - ramp_x),
-                          action='none')]
-            approach = [dict(x=ex, y=ey, yaw=math.atan2(ramp_y - ey, ramp_x - ex),
-                             action='none')]
+            leave = [dict(x=ex, y=ey, yaw=math.atan2(ey - ramp_y, ex - ramp_x), action='none')]
+            approach = [dict(leave[0], yaw=math.atan2(ramp_y - ey, ramp_x - ex))]
 
-        waypoints = []   # sweep only; each tagged with its row for splitting
+        rows_wps = []   # sweep waypoints, one list per row
         forward = True
         row_count = 0
         s = s_min
@@ -198,6 +202,7 @@ class CoveragePlanner(Node):
             free[valid] = safe_mask[srows[valid], scols[valid]]
             idx = np.flatnonzero(free)
             if len(idx):
+                row = []
                 # Keep separate free runs separate instead of sweeping through gaps.
                 segments = np.split(idx, np.flatnonzero(np.diff(idx) > 1) + 1)
                 if not forward:
@@ -214,9 +219,9 @@ class CoveragePlanner(Node):
                         k = int(round(kf))
                         r, c = int(srows[k]), int(scols[k])
                         action = 'none' if j == 0 else 'sweeping'
-                        waypoints.append(dict(x=float(wx[r, c]), y=float(wy[r, c]),
-                                              yaw=heading, action=action,
-                                              _row=row_count))
+                        row.append(dict(x=float(wx[r, c]), y=float(wy[r, c]),
+                                        yaw=heading, action=action))
+                rows_wps.append(row)
                 forward = not forward
                 row_count += 1
             s += row_step
@@ -225,43 +230,38 @@ class CoveragePlanner(Node):
 
         # Drop consecutive waypoints closer than min_waypoint_spacing.
         prev = (leave or [home])[-1]
-        pruned = []
-        for wp in waypoints:
-            if math.hypot(wp['x'] - prev['x'], wp['y'] - prev['y']) < min_waypoint_spacing:
-                continue
-            pruned.append(wp)
-            prev = wp
+        for row in rows_wps:
+            kept = []
+            for wp in row:
+                if math.hypot(wp['x'] - prev['x'], wp['y'] - prev['y']) >= min_waypoint_spacing:
+                    kept.append(wp)
+                    prev = wp
+            row[:] = kept
+        rows_wps = [row for row in rows_wps if row]
 
-        rows_wps = {}
-        for wp in pruned:
-            rows_wps.setdefault(wp.pop('_row'), []).append(wp)
-        rows_wps = [rows_wps[k] for k in sorted(rows_wps)]
-
-        breaks = self.pick_returns(rows_wps, ramp_x, ramp_y)
+        breaks = self.pick_returns(rows_wps, ramp_x, ramp_y, interim_returns)
         trip = approach + [dropoff] + leave   # home to empty, then back out
         out = [home] + leave
         for k, row in enumerate(rows_wps):
             out += row
             if k in breaks:
-                out += [dict(w) for w in trip]
-        out += approach + [dict(dropoff)]
+                out += trip
+        out += approach + [dropoff]
         self.get_logger().info(
             f'Generated {len(out)} waypoints across {row_count} rows, '
             f'{len(breaks)} mid-route drop-off(s)'
             + (f' after row(s) {", ".join(str(b + 1) for b in sorted(breaks))}' if breaks else ''))
-        return out
+        return out, zones, (data, meta, ramp_rect)
 
-    def pick_returns(self, rows_wps, hx, hy):
+    def pick_returns(self, rows_wps, hx, hy, n):
         """Row indices after which to go home and empty (mid-route)."""
-        n, nrows = self.interim_returns, len(rows_wps)
+        nrows = len(rows_wps)
         if n <= 0 or nrows < 2:
             if n > 0:
                 self.get_logger().warn('Too few rows for a mid-route drop-off; skipping')
             return set()
-        cum, total = [], 0
-        for row in rows_wps:
-            total += len(row)
-            cum.append(total)
+        cum = list(accumulate(map(len, rows_wps)))
+        total = cum[-1]
         chosen = set()
         for i in range(1, n + 1):
             target = total * i / (n + 1)
@@ -294,9 +294,8 @@ class CoveragePlanner(Node):
                                'robot will leave home however Nav2 chooses')
         return None
 
-    def write_keepout_map(self, map_path):
+    def write_keepout_map(self, map_path, data, meta, ramp_rect):
         """map_keepout.pgm/.yaml: the SLAM map with the ramp painted as a wall."""
-        data, meta, ramp_rect = self._keepout
         out = data.copy()
         out[ramp_rect] = 255 if meta.get('negate', 0) else 0   # occupied
         base = os.path.join(os.path.dirname(os.path.abspath(map_path)), 'map_keepout')

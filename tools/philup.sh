@@ -39,12 +39,22 @@ win() {
   tmux send-keys -t "$S:$1" "$ROS_ENV; $2" Enter
 }
 
-# Ctrl+C a window, give ROS time to shut down, then close it
+# Ctrl+C windows (all at once), wait until each is back at a bash prompt
+# (max ~8 s, so ROS can shut down cleanly), then close them
 stopwin() {
-  has_win "$1" || return 0
-  tmux send-keys -t "$S:$1" C-c
-  sleep 4
-  tmux kill-window -t "$S:$1" 2>/dev/null
+  local w live=()
+  for w in "$@"; do has_win "$w" && { tmux send-keys -t "$S:$w" C-c; live+=("$w"); }; done
+  [ ${#live[@]} -eq 0 ] && return 0
+  local t=0 busy
+  while [ "$t" -lt 16 ]; do
+    busy=0
+    for w in "${live[@]}"; do
+      [ "$(tmux display -p -t "$S:$w" '#{pane_current_command}' 2>/dev/null)" = bash ] || busy=1
+    done
+    [ "$busy" = 0 ] && break
+    sleep 0.5; t=$((t + 1))
+  done
+  for w in "${live[@]}"; do tmux kill-window -t "$S:$w" 2>/dev/null; done
 }
 
 wait_node() {  # wait_node <name> <seconds>
@@ -56,8 +66,8 @@ wait_node() {  # wait_node <name> <seconds>
 }
 
 show() {  # jump to a window: switch if inside tmux, otherwise attach
-  if [ -n "$TMUX" ]; then tmux select-window -t "$S:$1"
-  else tmux select-window -t "$S:$1"; tmux attach -t "$S"; fi
+  tmux select-window -t "$S:$1"
+  [ -n "$TMUX" ] || tmux attach -t "$S"
 }
 
 plan() {
@@ -76,10 +86,11 @@ plan() {
   echo "Happy with it?  ->  philup nav      Want different spacing from walls?  ->  philup plan 0.4"
 }
 
-cancel_nav() {
-  ros2 service call /follow_waypoints/_action/cancel_goal action_msgs/srv/CancelGoal "{}" >/dev/null 2>&1
-  ros2 service call /navigate_to_pose/_action/cancel_goal action_msgs/srv/CancelGoal "{}" >/dev/null 2>&1
-  ros2 topic pub --once /cmd_vel geometry_msgs/msg/Twist '{}' >/dev/null 2>&1
+cancel_nav() {  # each ros2 CLI call takes seconds on the Pi, so run them together
+  ros2 service call /follow_waypoints/_action/cancel_goal action_msgs/srv/CancelGoal "{}" >/dev/null 2>&1 &
+  ros2 service call /navigate_to_pose/_action/cancel_goal action_msgs/srv/CancelGoal "{}" >/dev/null 2>&1 &
+  ros2 topic pub --once /cmd_vel geometry_msgs/msg/Twist '{}' >/dev/null 2>&1 &
+  wait
 }
 
 # ---- eyes (NeoPixels need root; sudo wipes the env, so pass the domain through
@@ -107,8 +118,12 @@ XML
     export PYTHONPATH="$USP:$PYTHONPATH" &&
     setsid nohup ros2 run philup_clean eyes_node > /tmp/philup_eyes.log 2>&1 < /dev/null &' \
     || die "sudo failed"
-  sleep 5
-  eyes_running || die "Eyes node didn't start. Log: cat /tmp/philup_eyes.log"
+  local t=0
+  until eyes_running; do
+    sleep 0.5; t=$((t + 1))
+    [ "$t" -ge 10 ] && die "Eyes node didn't start. Log: cat /tmp/philup_eyes.log"
+  done
+  sleep 2   # give it a moment to join ROS before patterns are sent
 }
 
 case "$1" in
@@ -154,7 +169,7 @@ TXT
       warn "Map save failed, retrying ($i/3)"; sleep 2
     done
     say "Stopping teleop and SLAM (bring-up keeps running). Don't move the robot."
-    stopwin teleop; stopwin slam
+    stopwin teleop slam
     plan "$2"
     ;;
 
@@ -163,8 +178,8 @@ TXT
   nav)
     need_tmux
     has_win bringup || die "Bring-up isn't running. Start with: philup map"
-    has_win slam && { warn "Stopping SLAM (can't run with Nav2)"; stopwin slam; }
-    has_win teleop && stopwin teleop
+    has_win slam && warn "Stopping SLAM (can't run with Nav2)"
+    stopwin slam teleop
     [ -f "$M/waypoints.json" ] || die "No route yet: philup plan"
     say "Starting Nav2"
     win nav "ros2 launch philup_clean nav.launch.py"
@@ -188,7 +203,8 @@ TXT
   stop)
     has_win clean && tmux send-keys -t "$S:clean" C-c
     say "Cancelling Nav2 goals and stopping motors"
-    cancel_nav; cancel_nav
+    cancel_nav
+    ros2 topic pub --once /cmd_vel geometry_msgs/msg/Twist '{}' >/dev/null 2>&1   # in case Nav2 sent one more command
     echo "Stopped. If it still moves: philup down"
     ;;
 
@@ -233,7 +249,8 @@ PY
   down)
     has_session || { echo "Nothing running"; exit 0; }
     has_win clean && { tmux send-keys -t "$S:clean" C-c; cancel_nav; }
-    for w in clean nav teleop slam bringup; do stopwin "$w"; done
+    stopwin clean nav teleop slam
+    stopwin bringup   # last, so the driver stops the motors after everything else
     tmux kill-session -t "$S" 2>/dev/null
     echo "All stopped. (Eyes node, if on: philup eyes stop)"
     ;;

@@ -5,12 +5,12 @@ import os
 MAP_DIR = os.path.expanduser('~/ros2_ws/src/philup_clean/map')
 # The planner writes map_keepout.* (ramp painted as a wall). Use it only if it
 # was made from the current map, so a fresh SLAM map never gets an old ramp.
-_keep = os.path.join(MAP_DIR, 'map_keepout.yaml')
+# (The planner writes the .pgm and .yaml together, so checking the .pgm is enough.)
 _keep_pgm = os.path.join(MAP_DIR, 'map_keepout.pgm')
 _map_pgm = os.path.join(MAP_DIR, 'map.pgm')
-if (os.path.exists(_keep) and os.path.exists(_keep_pgm) and os.path.exists(_map_pgm)
+if (os.path.exists(_keep_pgm) and os.path.exists(_map_pgm)
         and os.path.getmtime(_keep_pgm) >= os.path.getmtime(_map_pgm)):
-    MAP_YAML = _keep
+    MAP_YAML = os.path.join(MAP_DIR, 'map_keepout.yaml')
 else:
     MAP_YAML = os.path.join(MAP_DIR, 'map.yaml')
 print(f'[nav.launch] using map: {MAP_YAML}')

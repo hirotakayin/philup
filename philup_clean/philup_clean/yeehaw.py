@@ -43,38 +43,16 @@ class Yeehaw:
         else:
             time.sleep(dt)
 
-    def pose(self):
-        """Current odom (x, y, yaw), or None before the first /odom message."""
-        if self._x is None or self._yaw is None:
-            return None
-        return self._x, self._y, self._yaw
-
-    def reverse_to(self, start, timeout=8.0):
-        """After a drop-off, keep backing straight down the ramp line until
-        we're back where the climb started (odom), so Nav2 can plan from home
-        instead of from the edge of the ramp keep-out zone."""
+    def _reverse_cmd(self, target_yaw):
+        """Twist for backing down the ramp line, steering back onto target_yaw."""
         from geometry_msgs.msg import Twist
-        if start is None or self.pose() is None:
-            self._log.warn('reverse_to: no odom - skipping')
-            return
-        sx, sy, syaw = start
-        end = time.time() + timeout
-        while time.time() < end:
-            # how far ahead of the start point we still are, along the ramp line
-            ahead = (self._x - sx) * math.cos(syaw) + (self._y - sy) * math.sin(syaw)
-            if ahead <= 0.02:
-                break
-            msg = Twist()
-            msg.linear.x = REV_SPEED
-            err = self._angle_diff(syaw, self._yaw)
+        msg = Twist()
+        msg.linear.x = REV_SPEED
+        if self._yaw is not None:
+            err = self._angle_diff(target_yaw, self._yaw)
             if abs(err) > YAW_DEADBAND_RAD:
                 msg.angular.z = max(-0.50, min(0.50, 2.0 * err))
-            self._pub.publish(msg)
-            self._spin_step(0.05)
-        for _ in range(3):
-            self._pub.publish(Twist())
-            self._spin_step(0.05)
-        self._log.info('back at the start of the climb')
+        return msg
 
     def _set_servo(self, angle):
         msg = Int32()
@@ -224,13 +202,17 @@ class Yeehaw:
 
         self._pub.publish(Twist())
 
-    def run(self):
+    def run(self, back_to_start=False):
+        """Climb, tip, roll down REV_DISTANCE_M. With back_to_start, keep
+        reversing until back where the climb started (odom), e.g. so Nav2 can
+        plan from home again mid-route instead of from the ramp's edge."""
         from geometry_msgs.msg import Twist
         self._set_servo(0)
         for _ in range(6):
             self._spin_step(0.05)
 
         target_yaw = self._yaw if self._yaw is not None else 0.0
+        start = (self._x, self._y) if self._x is not None else None
         self._climb_to_switch(target_yaw, realign=False)
 
         time.sleep(1.0)
@@ -258,13 +240,10 @@ class Yeehaw:
                         self._log.info(f'cleared ramp ({rev_dist:.2f} m)')
                         break
 
-                msg = Twist()
-                msg.linear.x = REV_SPEED
-                msg.angular.z = 0.0
+                msg = self._reverse_cmd(rev_target_yaw)
                 if self._yaw is not None:
                     err = self._angle_diff(rev_target_yaw, self._yaw)
                     if abs(err) > YAW_DEADBAND_RAD:
-                        msg.angular.z = max(-0.50, min(0.50, 2.0 * err))
                         if (time.time() - last_reset_t) > 1.0 and rev_shifts < 2:
                             rev_shifts += 1
                             reset_triggered = True
@@ -296,6 +275,20 @@ class Yeehaw:
             self._climb_to_switch(rev_target_yaw, realign=True)
             for _ in range(10):
                 self._spin_step(0.05)
+
+        if back_to_start and start is not None:
+            sx, sy = start
+            end = time.time() + 8.0
+            while time.time() < end:
+                ahead = (self._x - sx) * math.cos(target_yaw) + (self._y - sy) * math.sin(target_yaw)
+                if ahead <= 0.02:
+                    break
+                self._pub.publish(self._reverse_cmd(target_yaw))
+                self._spin_step(0.05)
+            for _ in range(3):
+                self._pub.publish(Twist())
+                self._spin_step(0.05)
+            self._log.info('back at the start of the climb')
 
 
 def main():

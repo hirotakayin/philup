@@ -49,7 +49,7 @@ def write_png(path, w, h, rgb):
         return struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d) & 0xffffffff)
     with open(path, 'wb') as f:
         f.write(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0))
-                + chunk(b'IDAT', zlib.compress(raw, 9)) + chunk(b'IEND', b''))
+                + chunk(b'IDAT', zlib.compress(raw, 6)) + chunk(b'IEND', b''))
 
 
 def main():
@@ -67,23 +67,23 @@ def main():
     w, h, pix = read_pgm(os.path.join(os.path.dirname(os.path.abspath(a.map)), img))
     s = a.scale
     W, H = w * s, h * s
-    rgb = bytearray(W * H * 3)
+    # wall / free / unknown, each map cell blown up to s x s pixels
+    cell = [bytes((40, 40, 40) if v < 100 else (255, 255, 255) if v > 250
+                  else (190, 190, 190)) * s for v in range(256)]
+    rgb = bytearray()
     for y in range(h):
-        for x in range(w):
-            v = pix[y * w + x]
-            c = (40, 40, 40) if v < 100 else (255, 255, 255) if v > 250 else (190, 190, 190)
-            for yy in range(y * s, y * s + s):
-                o = (yy * W + x * s) * 3
-                rgb[o:o + 3 * s] = bytes(c) * s
+        row = b''.join(cell[v] for v in pix[y * w:(y + 1) * w])
+        rgb += row * s
 
     def to_px(mx, my):
         return (mx - ox) / res * s, (h - (my - oy) / res) * s
 
     def dot(px, py, r, c):
+        c = bytes(c)
         for yy in range(int(py - r), int(py + r) + 1):
             for xx in range(int(px - r), int(px + r) + 1):
                 if 0 <= xx < W and 0 <= yy < H and (xx - px) ** 2 + (yy - py) ** 2 <= r * r:
-                    rgb[(yy * W + xx) * 3:(yy * W + xx) * 3 + 3] = bytes(c)
+                    rgb[(yy * W + xx) * 3:(yy * W + xx) * 3 + 3] = c
 
     def line(p, q, c, r=1.2):
         n = int(max(abs(q[0] - p[0]), abs(q[1] - p[1]))) + 1
@@ -119,10 +119,10 @@ def main():
                                        'ramp_zone.json')
     if os.path.exists(zone_path):
         zones = json.load(open(zone_path))
-        if 'home' in zones:
-            zone(zones['home'], fill=False)   # outline: no sweep points here
-        if 'ramp' in zones:
-            zone(zones['ramp'], fill=True)    # filled: ramp, treated as a wall
+        # home: outline (no sweep points); ramp: filled (treated as a wall)
+        for name, fill in (('home', False), ('ramp', True)):
+            if name in zones:
+                zone(zones[name], fill)
     elif a.zone:
         print(f'zone file not found: {a.zone}')
 
@@ -130,11 +130,13 @@ def main():
     pts = [to_px(p['x'], p['y']) for p in wps]
     # one colour per leg (a leg ends at each drop-off = trip home to empty)
     leg_cols = [(40, 90, 220), (0, 150, 70), (200, 110, 0), (150, 50, 200)]
-    leg = 0
+    legs = [0]   # waypoints per leg
     for (p, q), wp in zip(zip(pts, pts[1:]), wps):
-        line(p, q, leg_cols[leg % len(leg_cols)])
+        line(p, q, leg_cols[(len(legs) - 1) % len(leg_cols)])
         if wp.get('action') == 'dropoff':
-            leg += 1
+            legs.append(0)
+        else:
+            legs[-1] += 1
     for p, wp in zip(pts, wps):
         col = {'sweeping': (240, 140, 0), 'dropoff': (150, 50, 200)}.get(wp.get('action'), (40, 90, 220))
         dot(*p, s * 0.35, col)
@@ -150,12 +152,6 @@ def main():
         dot(*p, s * 0.6, (0, 190, 210))
 
     write_png(a.output, W, H, rgb)
-    legs, n = [], 0
-    for wp in wps:
-        if wp.get('action') == 'dropoff':
-            legs.append(n); n = 0
-        else:
-            n += 1
     print(f'{len(wps)} waypoints -> {a.output} ({W}x{H})')
     print(f'{len(legs)} drop-off(s); waypoints per leg: {legs}  '
           '(leg colours: blue, green, orange, purple)')

@@ -94,13 +94,9 @@ class WaypointAdapter(Node):
         """Tell AMCL we're at the drop-off pose again (the climb tilts the
         lidar and slips the wheels, so its estimate can drift)."""
         msg = PoseWithCovarianceStamped()
-        msg.header.frame_id = 'map'
-        msg.header.stamp = self.get_clock().now().to_msg()
-        msg.pose.pose.position.x = wp['x']
-        msg.pose.pose.position.y = wp['y']
-        _, _, z, w = yaw_to_quat(wp.get('yaw', 0.0))
-        msg.pose.pose.orientation.z = z
-        msg.pose.pose.orientation.w = w
+        p = make_pose(self, wp)
+        msg.header = p.header
+        msg.pose.pose = p.pose
         msg.pose.covariance[0] = 0.05
         msg.pose.covariance[7] = 0.05
         msg.pose.covariance[35] = 0.03
@@ -119,7 +115,6 @@ class WaypointAdapter(Node):
         n = len(self._legs)
         self.get_logger().info(f'Route: {n} leg(s), {n - 1} mid-route drop-off(s)')
         for i, (leg, dropoff) in enumerate(self._legs, 1):
-            last = i == n
             if leg:
                 goal = FollowWaypoints.Goal()
                 goal.poses = [make_pose(self, wp) for wp in leg]
@@ -141,12 +136,10 @@ class WaypointAdapter(Node):
 
             self.get_logger().info('At ramp, running dropoff')
             self._set_eyes('ramp')
-            start = self._yeehaw.pose()
-            self._yeehaw.run()
+            mid_route = i < n
+            self._yeehaw.run(back_to_start=mid_route)
             self._cmd.publish(Twist())
-
-            if not last:
-                self._yeehaw.reverse_to(start)
+            if mid_route:
                 self._relocalize(dropoff)
 
         self._set_eyes('party')

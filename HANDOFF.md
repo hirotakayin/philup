@@ -82,7 +82,7 @@ This was tested on a laptop with the old map in the repo, using stubbed ROS. It 
 
 So after a restart, LEDs left lit from the last run could never be turned off.
 
-**Fixed in the repo:** the node now clears the LEDs at startup, always obeys `off`, and waits for the animation thread before blanking on shutdown.
+**Fixed in the repo:** the node now clears the LEDs at startup, so its idea of "off" matches what the LEDs actually show. It also waits for the animation thread before blanking on shutdown.
 
 **Workaround until it's deployed:** send any other pattern first, then `off`.
 

@@ -144,10 +144,8 @@ class EyesNode(Node):
         if name not in PATTERNS:
             self.get_logger().warn(f"Unknown eye pattern '{msg.data}'")
             return
-        # don't restart an animation that's already showing, but always
-        # honour "off" so it works even if the LEDs got out of sync
-        if PATTERNS[name] is self.current and name != "off":
-            return
+        if PATTERNS[name] is self.current:
+            return  # already showing it; don't restart the animation
         self.get_logger().info(f"Eyes -> {name}")
         self.current = PATTERNS[name]
         changed.set()
