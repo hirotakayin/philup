@@ -82,17 +82,19 @@ class RunLogger:
         return tr.translation.x, tr.translation.y, _yaw(tr.rotation)
 
     def heading_check(self, label, wp, warn_deg=5.0):
-        """Log how far the robot's map pose is from wp (e.g. home before a climb)."""
+        """Log how far the robot's map pose is from wp (e.g. home before a
+        climb). Returns the heading error in rad (+ = left), or None."""
         p = self.pose()
         if p is None:
             self._log.warn(f'{label}: no map pose to check against')
-            return
+            return None
         dyaw = math.degrees(_wrap(p[2] - wp.get('yaw', 0.0)))
         dist = 100 * math.hypot(p[0] - wp['x'], p[1] - wp['y'])
         msg = (f'{label}: heading {math.degrees(p[2]):.1f} deg vs saved {math.degrees(wp.get("yaw", 0.0)):.1f} '
                f'-> off by {dyaw:+.1f} deg (+ = left), {dist:.0f} cm from the saved spot '
                f'(AMCL std {self._amcl_std[0] or "n/a"} m, {self._amcl_std[1] or "n/a"} deg)')
         (self._log.warn if abs(dyaw) > warn_deg else self._log.info)(msg)
+        return math.radians(dyaw)
 
     def begin(self, label, wp):
         """Start tracking a new target (ends the previous one)."""

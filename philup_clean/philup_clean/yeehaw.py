@@ -202,19 +202,37 @@ class Yeehaw:
 
         self._pub.publish(Twist())
 
-    def run(self, back_to_start=False):
+    def _turn_to(self, yaw, tol=0.05, timeout=6.0):
+        """Turn in place to odom heading `yaw` (within tol rad)."""
+        from geometry_msgs.msg import Twist
+        end = time.time() + timeout
+        while self._yaw is not None and time.time() < end:
+            err = self._angle_diff(yaw, self._yaw)
+            if abs(err) < tol:
+                break
+            msg = Twist()
+            msg.angular.z = math.copysign(max(0.25, min(0.6, 2.0 * abs(err))), err)
+            self._pub.publish(msg)
+            self._spin_step(0.05)
+        self._pub.publish(Twist())
+
+    def run(self, back_to_start=False, yaw_offset=0.0):
         """Climb, tip, roll down REV_DISTANCE_M. With back_to_start, keep
         reversing until back where the climb started (odom), e.g. so Nav2 can
-        plan from home again mid-route instead of from the ramp's edge."""
+        plan from home again mid-route instead of from the ramp's edge.
+        yaw_offset: turn this much (rad) first and climb along that heading,
+        e.g. the error vs the ramp's real heading; 0 = climb as currently facing."""
         from geometry_msgs.msg import Twist
         self._set_servo(0)
         for _ in range(6):
             self._spin_step(0.05)
 
-        target_yaw = self._yaw if self._yaw is not None else 0.0
+        target_yaw = (self._yaw if self._yaw is not None else 0.0) + yaw_offset
         start = (self._x, self._y) if self._x is not None else None
-        self._log.info(f'climb heading locked to current odom heading '
-                       f'{math.degrees(target_yaw):.1f} deg')
+        self._log.info(f'climb heading: odom {math.degrees(target_yaw):.1f} deg '
+                       f'(turning {math.degrees(yaw_offset):+.1f} deg first)')
+        if yaw_offset:
+            self._turn_to(target_yaw)
         self._climb_to_switch(target_yaw, realign=False)
 
         time.sleep(1.0)

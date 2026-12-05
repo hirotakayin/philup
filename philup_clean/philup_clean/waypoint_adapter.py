@@ -157,13 +157,17 @@ class WaypointAdapter(Node):
                 return
 
             # Nav2 calls the goal reached within yaw_goal_tolerance (0.5 rad =
-            # 28.6 deg), and yeehaw climbs along whatever heading it starts at
-            self.runlog.heading_check('At ramp', dropoff)
+            # 28.6 deg), so square up to the saved ramp heading before climbing
+            off = self.runlog.heading_check('At ramp', dropoff) or 0.0
+            if abs(off) > math.radians(45):
+                self.get_logger().error('Heading too far off to trust - not climbing')
+                self._set_eyes('lost')
+                return
             self.get_logger().info('At ramp, running dropoff')
             self._set_eyes('ramp')
             mid_route = i < n
             self.runlog.begin('yeehaw', dropoff)
-            self._yeehaw.run(back_to_start=mid_route)
+            self._yeehaw.run(back_to_start=mid_route, yaw_offset=-off)
             self.runlog.end()
             self._cmd.publish(Twist())
             if mid_route:
