@@ -203,14 +203,7 @@ For example: `... -p ramp_gap:=0.35 -p ramp_length:=0.7 -p ramp_width:=0.5`.
 
 Run this **on your laptop, not over SSH**. It needs Python 3 and nothing else. Use the copy of [`tools/plot_waypoints.py`](tools/plot_waypoints.py) from this repo.
 
-**Windows (PowerShell).** First, a one-time setup. **Run it from inside this repo's folder**, so `tools\plot_waypoints.py` can be found:
-
-```powershell
-mkdir $HOME\waypoint_test -Force
-copy tools\plot_waypoints.py $HOME\waypoint_test\
-```
-
-Then, each time you plan a route:
+**Windows (PowerShell):**
 
 ```powershell
 cd $HOME\waypoint_test
@@ -219,7 +212,9 @@ python plot_waypoints.py --map map.yaml --waypoints waypoints.json --ramp ramp_p
 start waypoints_plot.png
 ```
 
-**Linux/macOS:** run the same commands with `mkdir -p ~/waypoint_test`, `cp`, `python3`, and `xdg-open` or `open`.
+`plot_waypoints.py` must be in `$HOME\waypoint_test`. If it isn't yet, or if this repo has a newer version, copy it there from `tools\` in File Explorer.
+
+**Linux/macOS:** run the same commands with `python3`, and `xdg-open` or `open`.
 
 **Reading the plot:**
 
@@ -332,6 +327,27 @@ scp "philup@philup.wifi.local.cmu.edu:philup_logs/run_*.csv" .
 python plot_waypoints.py --map map.yaml --waypoints waypoints.json --ramp ramp_pose.json --track <run_file>.csv --output run_plot.png
 start run_plot.png
 ```
+
+### Watch a run live
+
+The CSV is written to disk every 0.1 s, so you can also watch a run as it happens. On your laptop, from this repo's folder:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\watch_run.ps1
+```
+
+A browser page opens with `live_plot.png`. Every 10 s the script fetches the newest run CSV and redraws the plot, and the page reloads itself. The **magenta line** is the path driven so far, and the **magenta dot** is where the robot is now. Press Ctrl+C to stop watching. It needs the latest `plot_waypoints.py` in `$HOME\waypoint_test`.
+
+Without an SSH key, it asks for the robot's password on every refresh. Set one up once:
+
+```powershell
+ssh-keygen
+type $HOME\.ssh\id_ed25519.pub | ssh philup@philup.wifi.local.cmu.edu "mkdir -p ~/.ssh && cat >> ~/.ssh/authorized_keys"
+```
+
+**If you Ctrl+C the adapter mid-run,** the CSV is still saved up to that moment. Nav2 keeps driving to its current goal, though, so stop Nav2 too (see "Stop" above).
+
+**When the robot gets stuck,** Nav2 retries on its own. If the robot makes less than 0.5 m of progress in 10 s, Nav2 clears its costmaps, spins 90°, waits 5 s, and backs up 0.30 m, retrying up to 6 times. After that it skips the waypoint. This spin can look like the "360s", so check the Nav2 terminal for `Running spin` / `Running backup`. Details are in HANDOFF.md section 4b.
 
 ---
 
