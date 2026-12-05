@@ -24,6 +24,18 @@ class CoveragePlanner(Node):
         # Drop consecutive waypoints closer than this (kills degenerate
         # duplicates from short runs; raise it to merge tight turn corners).
         self.declare_parameter('min_waypoint_spacing', 0.1)
+        # The ramp sits straight AHEAD of the saved home pose (yeehaw drives
+        # forward onto it). Its low end is invisible to the 2D lidar, so the
+        # map shows it as free floor; these carve it out as a keep-out box.
+        #   ramp_gap:    home centre -> near edge of the ramp, along home yaw
+        #   ramp_length: how far the ramp extends forward from that edge
+        #   ramp_width:  ramp width, centred on the home heading line
+        self.declare_parameter('ramp_gap', 0.30)
+        self.declare_parameter('ramp_length', 0.80)
+        self.declare_parameter('ramp_width', 0.45)
+        # Also write map_keepout.pgm/.yaml (ramp painted as a wall) next to the
+        # map so Nav2 plans around the ramp too. nav.launch.py prefers it.
+        self.declare_parameter('write_keepout_map', True)
 
         map_path    = self.get_parameter('map_path').get_parameter_value().string_value
         output_path = self.get_parameter('output_path').get_parameter_value().string_value
@@ -32,6 +44,10 @@ class CoveragePlanner(Node):
         ramp_file = self.get_parameter('ramp_file').get_parameter_value().string_value
         waypoint_spacing = self.get_parameter('waypoint_spacing').get_parameter_value().double_value
         min_waypoint_spacing = self.get_parameter('min_waypoint_spacing').get_parameter_value().double_value
+        self.ramp_gap = self.get_parameter('ramp_gap').get_parameter_value().double_value
+        self.ramp_length = self.get_parameter('ramp_length').get_parameter_value().double_value
+        self.ramp_width = self.get_parameter('ramp_width').get_parameter_value().double_value
+        write_keepout = self.get_parameter('write_keepout_map').get_parameter_value().bool_value
         if not ramp_file:
             raise ValueError('Set ramp_file to the saved map-frame ramp pose JSON')
         with open(os.path.expanduser(ramp_file)) as f:
@@ -50,12 +66,21 @@ class CoveragePlanner(Node):
                                        ramp_yaw, waypoint_spacing, min_waypoint_spacing)
 
         if output_path:
-            os.makedirs(os.path.dirname(output_path), exist_ok=True)
+            out_dir = os.path.dirname(os.path.abspath(output_path))
+            os.makedirs(out_dir, exist_ok=True)
             with open(output_path, 'w') as f:
                 json.dump(waypoints, f, indent=2)
             self.get_logger().info(f'Saved {len(waypoints)} waypoints to {output_path}')
+            # Keep-out polygons for plot_waypoints.py (drawn in red)
+            zone_path = os.path.join(out_dir, 'ramp_zone.json')
+            with open(zone_path, 'w') as f:
+                json.dump(self.zones, f, indent=2)
+            self.get_logger().info(f'Saved ramp keep-out zones to {zone_path}')
         else:
             self.get_logger().warn('No output_path provided')
+
+        if write_keepout:
+            self.write_keepout_map(map_path)
 
     def generate_path(self, map_path, robot_width, clearance, ramp_x, ramp_y, ramp_yaw,
                       waypoint_spacing=1.0, min_waypoint_spacing=0.1):
@@ -80,6 +105,34 @@ class CoveragePlanner(Node):
         if np.any(data == 205) and gray_probability < free_thresh:
             raise ValueError('Map threshold treats gray (205) as free. Set map.yaml free_thresh to 0.196.')
         free_mask = occupied_probability < free_thresh
+
+        cols, rows = np.meshgrid(np.arange(width), np.arange(height))
+        lx = (cols + 0.5) * resolution
+        ly = (height - rows - 0.5) * resolution
+        wx = ox + math.cos(map_yaw)*lx - math.sin(map_yaw)*ly
+        wy = oy + math.sin(map_yaw)*lx + math.cos(map_yaw)*ly
+
+        # Ramp keep-out: a box in front of home, in home's own frame
+        # (u = forward along ramp_yaw, v = to the left).
+        cy, sy_ = math.cos(ramp_yaw), math.sin(ramp_yaw)
+        u = (wx - ramp_x) * cy + (wy - ramp_y) * sy_
+        v = -(wx - ramp_x) * sy_ + (wy - ramp_y) * cy
+        g, L, W = self.ramp_gap, self.ramp_length, self.ramp_width
+        ramp_rect = (u >= g) & (u <= g + L) & (np.abs(v) <= W / 2.0)
+        # Treat the ramp as an obstacle BEFORE erosion, so the usual clearance
+        # is kept from it just like from a wall.
+        free_mask = free_mask & ~ramp_rect
+        self._keepout = (data, meta, ramp_rect)
+
+        def to_world(pu, pv):
+            return [ramp_x + pu * cy - pv * sy_, ramp_y + pu * sy_ + pv * cy]
+        self.zones = {
+            'ramp': [to_world(g, -W / 2), to_world(g + L, -W / 2),
+                     to_world(g + L, W / 2), to_world(g, W / 2)],
+            'home': [[ramp_x - 0.35, ramp_y - 0.35], [ramp_x + 0.35, ramp_y - 0.35],
+                     [ramp_x + 0.35, ramp_y + 0.35], [ramp_x - 0.35, ramp_y + 0.35]],
+        }
+
         # Preserve clearance as a CENTER-to-obstacle distance, with a radius minimum.
         center_clearance = max(clearance, robot_width / 2.0)
         if clearance < robot_width / 2.0:
@@ -90,11 +143,9 @@ class CoveragePlanner(Node):
         yy, xx = np.ogrid[-cells:cells + 1, -cells:cells + 1]
         disk = xx**2 + yy**2 <= cells**2
         safe_mask = binary_erosion(free_mask, structure=disk, border_value=0)
-        cols, rows = np.meshgrid(np.arange(width), np.arange(height))
-        lx = (cols + 0.5) * resolution
-        ly = (height - rows - 0.5) * resolution
-        wx = ox + math.cos(map_yaw)*lx - math.sin(map_yaw)*ly
-        wy = oy + math.sin(map_yaw)*lx + math.cos(map_yaw)*ly
+        # Exit point: the robot faces the ramp at home, so leave sideways
+        # (or backwards) to the nearest safe spot instead of driving ahead.
+        exit_pt = self.find_exit(safe_mask, wx, wy, u, v)
         safe_mask[(abs(wx-ramp_x) <= 0.35) & (abs(wy-ramp_y) <= 0.35)] = False
 
         # Align the sweep to the room's long axis (principal axis of the free
@@ -119,6 +170,10 @@ class CoveragePlanner(Node):
         seg_spacing_cells = max(1.0, waypoint_spacing / resolution)
 
         waypoints = [dict(x=ramp_x, y=ramp_y, yaw=ramp_yaw, action='none')]
+        if exit_pt is not None:
+            ex, ey = exit_pt
+            waypoints.append(dict(x=ex, y=ey, yaw=math.atan2(ey - ramp_y, ex - ramp_x),
+                                  action='none'))
         forward = True
         row_count = 0
         s = s_min
@@ -163,9 +218,43 @@ class CoveragePlanner(Node):
             pruned.append(wp)
         waypoints = pruned
 
+        if exit_pt is not None:
+            # Come home the same way we left: via the side point, facing home.
+            ex, ey = exit_pt
+            waypoints.append(dict(x=ex, y=ey, yaw=math.atan2(ramp_y - ey, ramp_x - ex),
+                                  action='none'))
         waypoints.append(dict(x=ramp_x, y=ramp_y, yaw=ramp_yaw, action='dropoff'))
         self.get_logger().info(f'Generated {len(waypoints)} waypoints across {row_count} rows')
         return waypoints
+
+    def find_exit(self, safe_mask, wx, wy, u, v):
+        """Nearest safe cell beside (or behind) home, never ahead of it."""
+        dist = np.hypot(u, v)
+        # beside: within +-45 deg of straight left/right; behind as a fallback
+        beside = (np.abs(u) <= np.abs(v)) & (dist >= 0.3) & (dist <= 1.0) & safe_mask
+        behind = (u < 0) & (dist >= 0.3) & (dist <= 1.0) & safe_mask
+        for cand, label in ((beside, 'beside'), (behind, 'behind')):
+            if cand.any():
+                d = np.where(cand, dist, np.inf)
+                r, c = np.unravel_index(np.argmin(d), d.shape)
+                self.get_logger().info(
+                    f'Exit waypoint {label} home at {float(dist[r, c]):.2f} m')
+                return float(wx[r, c]), float(wy[r, c])
+        self.get_logger().warn('No safe exit point beside/behind home; '
+                               'robot will leave home however Nav2 chooses')
+        return None
+
+    def write_keepout_map(self, map_path):
+        """map_keepout.pgm/.yaml: the SLAM map with the ramp painted as a wall."""
+        data, meta, ramp_rect = self._keepout
+        out = data.copy()
+        out[ramp_rect] = 255 if meta.get('negate', 0) else 0   # occupied
+        base = os.path.join(os.path.dirname(os.path.abspath(map_path)), 'map_keepout')
+        Image.fromarray(out).save(base + '.pgm')
+        meta = dict(meta, image='map_keepout.pgm')
+        with open(base + '.yaml', 'w') as f:
+            yaml.safe_dump(meta, f, default_flow_style=None)
+        self.get_logger().info(f'Saved Nav2 keep-out map to {base}.yaml')
 
 
 def main(args=None):

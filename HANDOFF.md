@@ -1,0 +1,156 @@
+# Handoff: pending robot changes
+
+This file lists work that's done in this repo but **not yet on the robot**, plus a few follow-ups. Do the steps in order and tick them off. Delete this file once everything is done.
+
+Everything below was written and checked on a laptop **without** a robot. It's syntax-checked, but hasn't been run on PhilUp yet.
+
+---
+
+## 0. Fix: route drives onto the ramp (do this first)
+
+**Symptom:** the first waypoints, and Nav2's paths, go over the ramp. The low half of the ramp is invisible to the 2D lidar, so the map shows it as free floor. The planner's only exclusion was a 0.7 m square centred on home, not the ramp ahead of it.
+
+**Fixed in the repo:**
+
+- [`coverage_planner.py`](philup_clean/philup_clean/coverage_planner.py) treats a box ahead of home as a wall. It's set by the `ramp_gap`/`ramp_length`/`ramp_width` parameters, with defaults of 0.30/0.80/0.45 m.
+- The route now leaves and returns to home through a **side exit point**.
+- The planner writes `ramp_zone.json`, used by the plot, and `map_keepout.pgm/.yaml`, the map with the ramp painted in as a wall.
+- [`nav.launch.py`](philup_clean/launch/nav.launch.py) loads `map_keepout.yaml` when it's newer than `map.pgm`, so Nav2's paths avoid the ramp too. It prints which map it used.
+- [`tools/plot_waypoints.py`](tools/plot_waypoints.py) draws the ramp keep-out filled in red, and the home square as a red outline.
+
+This was tested on a laptop with the old map in the repo, using stubbed ROS. It has **not been tested on the robot.**
+
+**To deploy:**
+
+- [ ] Copy the files to the robot. Run this from the repo folder on your laptop:
+  ```powershell
+  scp philup_clean/philup_clean/coverage_planner.py philup@philup.wifi.local.cmu.edu:~/ros2_ws/src/philup_clean/philup_clean/
+  scp philup_clean/launch/nav.launch.py philup@philup.wifi.local.cmu.edu:~/ros2_ws/src/philup_clean/launch/
+  copy tools\plot_waypoints.py $HOME\waypoint_test\
+  ```
+- [ ] Rebuild on the robot. The launch file is installed by the build, so this step is required:
+  ```bash
+  cd ~/ros2_ws && colcon build --packages-select philup_clean && source install/setup.bash
+  ```
+- [ ] Measure the real ramp: the distance from the robot's centre at home to the ramp's near edge, plus the ramp's length and width. Rerun the planner with `-p ramp_gap:=... -p ramp_length:=... -p ramp_width:=...` (see README step 3).
+- [ ] Preview the route. The filled red box should cover the real ramp, and the route should leave home sideways.
+- [ ] Restart Nav2. Check that it prints `[nav.launch] using map: .../map_keepout.yaml`.
+- [ ] Watch the first run closely. If Nav2 refuses the final home goal, the box is too close to home: increase `ramp_gap`. The robot's radius is 0.17 m.
+- [ ] Possible side effect: the localization (AMCL) now also "sees" the painted ramp as a wall in its map. Watch for worse localization near home.
+
+---
+
+## 1. Fix: eye LEDs ignore `off`
+
+**Symptom:** `ros2 topic pub ... "{data: off}"` doesn't turn the eyes off. Other patterns work.
+
+**Cause:** [`eyes_node.py`](philup_clean/philup_clean/eyes_node.py) had three problems that combine:
+
+- On startup it assumed the LEDs were already off, but never cleared them.
+- It ignores any pattern it thinks is already showing.
+- On Ctrl+C, the animation thread could repaint one frame after the shutdown cleared the LEDs.
+
+So after a restart, LEDs left lit from the last run could never be turned off.
+
+**Fixed in the repo:** the node now clears the LEDs at startup, always obeys `off`, and waits for the animation thread before blanking on shutdown.
+
+**Workaround until it's deployed:** send any other pattern first, then `off`.
+
+**To deploy:**
+
+- [ ] Copy the fixed file to the robot. Run this from the repo folder on your laptop:
+  ```powershell
+  scp philup_clean/philup_clean/eyes_node.py philup@philup.wifi.local.cmu.edu:~/ros2_ws/src/philup_clean/philup_clean/eyes_node.py
+  ```
+- [ ] Rebuild on the robot:
+  ```bash
+  cd ~/ros2_ws && colcon build --packages-select philup_clean && source install/setup.bash
+  ```
+- [ ] Restart the eyes node with the command in [README → Eye LEDs](README.md#eye-leds).
+- [ ] Check: the LEDs go dark on startup, `party` then `off` works, and `off` sent twice in a row works. Ctrl+C on the node should leave the LEDs dark.
+
+---
+
+## 2. Boot takes ~7.5 minutes (SSH unreachable until ~4 min)
+
+**Measured with `systemd-analyze`:** 54 s kernel plus 6 min 37 s userspace. SSH waits on `network.target`, which arrives at about 3 min 43 s. Power is fine (`vcgencmd get_throttled` returned `0x0`).
+
+Unneeded services that fight over the SD card:
+
+| Service | Time |
+|---|---|
+| `snapd.seeded` | 3:18 |
+| `rpi-eeprom-update` | 2:38 |
+| `snapd` | 1:43 |
+| `snap.lxd.activate` | 1:31 |
+| `cloud-final` | 1:07 |
+| `apport` | 0:57 |
+| `pollinate` | 0:51 |
+
+**Suspected SD card problem:** the 54-second kernel load and the 43-second mount of `mmcblk0p2` are far slower than normal. During one boot the green LED stayed solid for minutes.
+
+### To do (when the robot isn't needed for a run)
+
+- [ ] Check what's installed as a snap:
+  ```bash
+  snap list
+  ```
+  Continue only if it lists just `core*`, `snapd` and `lxd`. ROS is installed with apt, not snap.
+- [ ] Disable the services:
+  ```bash
+  sudo snap remove --purge lxd
+  sudo systemctl disable --now snapd.service snapd.socket snapd.seeded.service
+  sudo systemctl disable rpi-eeprom-update.service apport.service pollinate.service
+  ```
+- [ ] Disable cloud-init. First check that `ls /etc/netplan/` lists a file with the Wi-Fi config, because otherwise the robot could lose Wi-Fi:
+  ```bash
+  ls /etc/netplan/
+  sudo touch /etc/cloud/cloud-init.disabled
+  ```
+- [ ] Reboot, then run `systemd-analyze`. The boot should take well under 2 minutes.
+- [ ] Test the SD card:
+  ```bash
+  sudo dmesg | grep -iE "mmc|voltage" | head -20
+  sudo dd if=/dev/mmcblk0 of=/dev/null bs=4M count=50 iflag=direct
+  dd if=/dev/zero of=~/ddtest bs=4M count=25 oflag=direct; rm ~/ddtest
+  ```
+  A healthy card reads at 40+ MB/s and writes at 10+ MB/s. If it's much slower, or `dmesg` shows `mmc` errors or timeouts, clone onto a new A2-rated card or a USB SSD.
+
+**Undo:** `sudo systemctl enable <service>`, `sudo rm /etc/cloud/cloud-init.disabled`.
+
+---
+
+## 3. Optional: one-command script [`tools/philup.sh`](tools/philup.sh)
+
+The script wraps the whole bring-up, map, plan, nav and clean sequence in a `tmux` session (`philup map`, `philup save`, `philup nav`, `philup clean`, `philup stop`, `philup eyes <pattern>`, and so on). **It hasn't been tested on the robot.** The manual commands in the README still work without it.
+
+- [ ] Install it using the steps in [README → Quick start with the script](README.md#quick-start-with-the-script).
+- [ ] Do a test run with someone ready to stop the robot. Check each step's output against the manual steps in the README.
+
+---
+
+## 4. Optional: faster driving during cleaning
+
+Nav2 drives at `desired_linear_vel: 0.1` m/s (see [`nav2_params.yaml`](philup_clean/config/nav2_params.yaml)).
+
+- [ ] Find a good speed live during a run:
+  ```bash
+  ros2 param set /controller_server FollowPath.desired_linear_vel 0.2
+  ```
+  Raise it in small steps. If the robot starts missing waypoints or losing its position, back off.
+- [ ] Once you've settled on a speed, set it in `nav2_params.yaml`, both in this repo and on the robot. The robot reads its copy from `~/ros2_ws/src/philup_clean/config/`, so no rebuild is needed. Restart Nav2 afterward.
+- [ ] Optionally, add `approach_velocity_scaling_dist: 0.2` under `FollowPath:` so the robot slows down less at each waypoint. The default is 0.6.
+
+---
+
+## 5. Other follow-ups
+
+- [ ] **Password in the repo:** [`philup_ui.py`](philup_ui.py) has the robot password in `DEFAULT_PASSWORD`, and the GitHub repo may be public. Remove it and change the robot's password.
+- [ ] **Route preview anti-aliasing** (from the team's notes): [`tools/plot_waypoints.py`](tools/plot_waypoints.py) draws pixel-sharp lines. Add smoothing if the plots need to look nicer.
+- [ ] **Commit:** none of the changes from this session are committed yet:
+  - [`README.md`](README.md): rewritten guide, servo order fix, Eye LEDs section
+  - [`HANDOFF.md`](HANDOFF.md): this file
+  - [`tools/philup.sh`](tools/philup.sh) and [`tools/plot_waypoints.py`](tools/plot_waypoints.py)
+  - [`.gitattributes`](.gitattributes): keeps `.sh` files with Linux line endings
+  - [`eyes_node.py`](philup_clean/philup_clean/eyes_node.py): the `off` fix
+  - [`coverage_planner.py`](philup_clean/philup_clean/coverage_planner.py) and [`nav.launch.py`](philup_clean/launch/nav.launch.py): the ramp keep-out

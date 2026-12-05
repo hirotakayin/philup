@@ -129,9 +129,14 @@ class EyesNode(Node):
         super().__init__("eyes_node")
         self.current = all_off
         self.running = True
+        # LEDs keep their last colours when a previous run died, so actually
+        # clear them instead of just assuming they are off
+        pixels.fill(off)
+        pixels.show()
         # default QoS so any publisher (adapter, app, ros2 topic pub) works
         self.create_subscription(String, "eyes", self.on_eyes, 10)
-        threading.Thread(target=self.animate, daemon=True).start()
+        self.thread = threading.Thread(target=self.animate, daemon=True)
+        self.thread.start()
         self.get_logger().info("Eyes ready, listening on /eyes")
 
     def on_eyes(self, msg):
@@ -139,8 +144,10 @@ class EyesNode(Node):
         if name not in PATTERNS:
             self.get_logger().warn(f"Unknown eye pattern '{msg.data}'")
             return
-        if PATTERNS[name] is self.current:
-            return  # already showing it; don't restart the animation
+        # don't restart an animation that's already showing, but always
+        # honour "off" so it works even if the LEDs got out of sync
+        if PATTERNS[name] is self.current and name != "off":
+            return
         self.get_logger().info(f"Eyes -> {name}")
         self.current = PATTERNS[name]
         changed.set()
@@ -154,6 +161,9 @@ class EyesNode(Node):
         self.running = False
         self.current = all_off
         changed.set()
+        # let the animation thread finish its frame before blanking, or it
+        # can repaint the LEDs after we turn them off
+        self.thread.join(timeout=1.0)
         pixels.fill(off)
         pixels.show()
 
