@@ -28,6 +28,9 @@ class CoveragePlanner(Node):
         # Drop consecutive waypoints closer than this (kills degenerate
         # duplicates from short runs; raise it to merge tight turn corners).
         self.declare_parameter('min_waypoint_spacing', 0.1)
+        # Skip free runs shorter than this (m): slivers along walls/zone edges
+        # that just add a back-and-forth hop without cleaning anything new.
+        self.declare_parameter('min_segment_length', 0.25)
         # The ramp sits straight AHEAD of the saved home pose (yeehaw drives
         # forward onto it). Its low end is invisible to the 2D lidar, so the
         # map shows it as free floor; these carve it out as a keep-out box.
@@ -52,6 +55,7 @@ class CoveragePlanner(Node):
         ramp_file = self.get_parameter('ramp_file').get_parameter_value().string_value
         waypoint_spacing = self.get_parameter('waypoint_spacing').get_parameter_value().double_value
         min_waypoint_spacing = self.get_parameter('min_waypoint_spacing').get_parameter_value().double_value
+        min_segment_length = self.get_parameter('min_segment_length').get_parameter_value().double_value
         ramp_box = tuple(self.get_parameter(k).get_parameter_value().double_value
                          for k in ('ramp_gap', 'ramp_length', 'ramp_width'))
         interim_returns = max(0, self.get_parameter('interim_returns').get_parameter_value().integer_value)
@@ -72,7 +76,8 @@ class CoveragePlanner(Node):
 
         waypoints, zones, keepout = self.generate_path(
             map_path, robot_width, clearance, ramp_x, ramp_y, ramp_yaw,
-            waypoint_spacing, min_waypoint_spacing, ramp_box, interim_returns)
+            waypoint_spacing, min_waypoint_spacing, ramp_box, interim_returns,
+            min_segment_length)
 
         if output_path:
             out_dir = os.path.dirname(os.path.abspath(output_path))
@@ -93,7 +98,8 @@ class CoveragePlanner(Node):
 
     def generate_path(self, map_path, robot_width, clearance, ramp_x, ramp_y, ramp_yaw,
                       waypoint_spacing=1.0, min_waypoint_spacing=0.1,
-                      ramp_box=(0.30, 0.80, 0.45), interim_returns=1):
+                      ramp_box=(0.30, 0.80, 0.45), interim_returns=1,
+                      min_segment_length=0.25):
         """Returns (waypoints, keep-out zones for the plot, (map data, map
         meta, ramp mask) for write_keepout_map)."""
         yaml_path = map_path.replace('.pgm', '.yaml')
@@ -189,11 +195,23 @@ class CoveragePlanner(Node):
             leave = [dict(x=ex, y=ey, yaw=math.atan2(ey - ramp_y, ex - ramp_x), action='none')]
             approach = [dict(leave[0], yaw=math.atan2(ramp_y - ey, ramp_x - ex))]
 
+        # Start the sweep at the corner nearest home: the row side (s) and the
+        # row end (t) closest to it, so the first leg doesn't open with a
+        # long diagonal across the room.
+        hdx, hdy = ramp_x - ox, ramp_y - oy
+        h_col = (math.cos(map_yaw)*hdx + math.sin(map_yaw)*hdy) / resolution - 0.5
+        h_row = height - (-math.sin(map_yaw)*hdx + math.cos(map_yaw)*hdy) / resolution - 0.5
+        h_t = (h_col - centroid[0])*d_col + (h_row - centroid[1])*d_row
+        h_s = (h_col - centroid[0])*n_col + (h_row - centroid[1])*n_row
+        s_values = np.arange(s_min, s_max + 1e-9, row_step)
+        if abs(h_s - s_max) < abs(h_s - s_min):
+            s_values = s_values[::-1]
+        forward = abs(h_t - t_min) <= abs(h_t - t_max)
+        min_seg_cells = min_segment_length / resolution
+
         rows_wps = []   # sweep waypoints, one list per row
-        forward = True
         row_count = 0
-        s = s_min
-        while s <= s_max:
+        for s in s_values:
             ts = np.arange(t_min, t_max + 1.0)
             scols = np.rint(centroid[0] + ts*d_col + s*n_col).astype(int)
             srows = np.rint(centroid[1] + ts*d_row + s*n_row).astype(int)
@@ -201,10 +219,11 @@ class CoveragePlanner(Node):
             free = np.zeros(len(ts), dtype=bool)
             free[valid] = safe_mask[srows[valid], scols[valid]]
             idx = np.flatnonzero(free)
-            if len(idx):
+            # Keep separate free runs separate instead of sweeping through gaps.
+            segments = [g for g in np.split(idx, np.flatnonzero(np.diff(idx) > 1) + 1)
+                        if len(g) and g[-1] - g[0] >= min_seg_cells]
+            if segments:
                 row = []
-                # Keep separate free runs separate instead of sweeping through gaps.
-                segments = np.split(idx, np.flatnonzero(np.diff(idx) > 1) + 1)
                 if not forward:
                     segments = segments[::-1]
                 heading = heading_axis + (0.0 if forward else math.pi)
@@ -224,7 +243,6 @@ class CoveragePlanner(Node):
                 rows_wps.append(row)
                 forward = not forward
                 row_count += 1
-            s += row_step
         if not row_count:
             raise ValueError('No sweep rows remain after applying clearance')
 
@@ -239,7 +257,8 @@ class CoveragePlanner(Node):
             row[:] = kept
         rows_wps = [row for row in rows_wps if row]
 
-        breaks = self.pick_returns(rows_wps, ramp_x, ramp_y, interim_returns)
+        breaks = self.pick_returns(rows_wps, (leave or [home])[-1], ramp_x, ramp_y,
+                                   interim_returns)
         trip = approach + [dropoff] + leave   # home to empty, then back out
         out = [home] + leave
         for k, row in enumerate(rows_wps):
@@ -253,14 +272,22 @@ class CoveragePlanner(Node):
             + (f' after row(s) {", ".join(str(b + 1) for b in sorted(breaks))}' if breaks else ''))
         return out, zones, (data, meta, ramp_rect)
 
-    def pick_returns(self, rows_wps, hx, hy, n):
-        """Row indices after which to go home and empty (mid-route)."""
+    def pick_returns(self, rows_wps, start, hx, hy, n):
+        """Row indices after which to go home and empty (mid-route), splitting
+        the route evenly by distance driven (metres), not waypoint count."""
         nrows = len(rows_wps)
         if n <= 0 or nrows < 2:
             if n > 0:
                 self.get_logger().warn('Too few rows for a mid-route drop-off; skipping')
             return set()
-        cum = list(accumulate(map(len, rows_wps)))
+        lengths, prev = [], start
+        for row in rows_wps:   # each row's length includes the hop into it
+            d = 0.0
+            for wp in row:
+                d += math.hypot(wp['x'] - prev['x'], wp['y'] - prev['y'])
+                prev = wp
+            lengths.append(d)
+        cum = list(accumulate(lengths))
         total = cum[-1]
         chosen = set()
         for i in range(1, n + 1):
@@ -269,8 +296,8 @@ class CoveragePlanner(Node):
             if not cands:
                 break
             mid = min(cands, key=lambda k: abs(cum[k] - target))
-            # among boundaries within 20% of the route of the even split
-            # (counted in waypoints), take the row end nearest home
+            # among boundaries within 20% of the route of the even split,
+            # take the row end nearest home
             near = [k for k in cands if abs(cum[k] - target) <= 0.2 * total] or [mid]
             best = min(near, key=lambda k: math.hypot(rows_wps[k][-1]['x'] - hx,
                                                        rows_wps[k][-1]['y'] - hy))

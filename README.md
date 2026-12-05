@@ -195,7 +195,7 @@ It should report the number of waypoints it saved. `obstacle_clearance` sets how
 
 For example: `... -p ramp_gap:=0.35 -p ramp_length:=0.7 -p ramp_width:=0.5`.
 
-**Mid-route emptying.** By default, the planner adds **one trip home to empty the bin halfway through the route**. It splits the route at a row boundary near the middle, choosing the row end closest to home. At that point the robot goes home through the exit point, runs the drop-off, reverses back to home, re-localizes, and carries on. Set the number of trips with `-p interim_returns:=N`. `0` means it only empties at the end, as before.
+**Mid-route emptying.** By default, the planner adds **one trip home to empty the bin halfway through the route**. It splits the route at a row boundary near the middle **by distance driven**, choosing the row end closest to home. The sweep starts in the corner nearest home, and free runs shorter than `min_segment_length` (default 0.25 m) are skipped, so slivers along walls don't add back-and-forth hops. At that point the robot goes home through the exit point, runs the drop-off, reverses back to home, re-localizes, and carries on. Set the number of trips with `-p interim_returns:=N`. `0` means it only empties at the end, as before.
 
 ---
 
