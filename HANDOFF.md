@@ -173,14 +173,37 @@ Nav2 drives at `desired_linear_vel: 0.1` m/s (see [`nav2_params.yaml`](philup_cl
 
 ---
 
+## 4b. Watching and debugging a run
+
+**Live progress plot.** The run CSV (`~/philup_logs/run_*.csv`) is written to disk every 0.1 s, so it can be copied off the robot mid-run. On the laptop:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\watch_run.ps1
+```
+
+Every 10 s it fetches the newest CSV and redraws `$HOME\waypoint_test\live_plot.png`, in a browser page that reloads itself. The magenta line is the driven track and the magenta dot is where the robot is now. Copy the latest `tools/plot_waypoints.py` into `$HOME\waypoint_test` first.
+
+- [ ] Set up an SSH key, or the script asks for the password on every refresh:
+  ```powershell
+  ssh-keygen
+  type $HOME\.ssh\id_ed25519.pub | ssh philup@philup.wifi.local.cmu.edu "mkdir -p ~/.ssh && cat >> ~/.ssh/authorized_keys"
+  ```
+
+**Ctrl+C keeps the log.** Everything up to the last sample is saved, and the adapter closes the log first when it exits. Ctrl+C on the adapter does **not** cancel the goal Nav2 is running, so stop Nav2 as well.
+
+**What happens when the robot is stuck.** Our code never calls Nav2's backup directly. Nav2 uses it on its own:
+
+- `behavior_server` in [`nav2_params.yaml`](philup_clean/config/nav2_params.yaml) loads `spin`, `backup` and `wait`.
+- There is no custom behavior tree, so Humble's default `navigate_to_pose_w_replanning_and_recovery` runs. When following or planning a path fails, it clears the costmaps and retries. After that it cycles: clear costmaps → spin 90° → wait 5 s → back up 0.30 m at 0.05 m/s, up to 6 retries.
+- "Stuck" means the default progress checker, which isn't configured in the repo: the robot must move 0.5 m within 10 s.
+- After the retries run out, the waypoint is skipped (`stop_on_failure: false`), and the adapter logs `Nav2 skipped route #[...]`.
+- Yeehaw has its own separate wall recovery, sent straight on `/cmd_vel`: back 1.0 s, then forward 0.8 s.
+- [ ] The recovery spin may cause some of the in-place 360s. Compare adapter `SPIN` lines with "Running spin" / "Running backup" in the Nav2 terminal. If they line up, consider adding a `progress_checker` with a smaller `required_movement_radius`, or a custom behavior tree without spin.
+
+---
+
 ## 5. Other follow-ups
 
 - [ ] **Password in the repo:** [`philup_ui.py`](philup_ui.py) has the robot password in `DEFAULT_PASSWORD`, and the GitHub repo may be public. Remove it and change the robot's password.
 - [ ] **Route preview anti-aliasing** (from the team's notes): [`tools/plot_waypoints.py`](tools/plot_waypoints.py) draws pixel-sharp lines. Add smoothing if the plots need to look nicer.
-- [ ] **Commit:** none of the changes from this session are committed yet:
-  - [`README.md`](README.md): rewritten guide, servo order fix, Eye LEDs section
-  - [`HANDOFF.md`](HANDOFF.md): this file
-  - [`tools/philup.sh`](tools/philup.sh) and [`tools/plot_waypoints.py`](tools/plot_waypoints.py)
-  - [`.gitattributes`](.gitattributes): keeps `.sh` files with Linux line endings
-  - [`eyes_node.py`](philup_clean/philup_clean/eyes_node.py): the `off` fix
-  - [`coverage_planner.py`](philup_clean/philup_clean/coverage_planner.py) and [`nav.launch.py`](philup_clean/launch/nav.launch.py): the ramp keep-out
+- [ ] **Push:** all changes are committed locally on branches `victordec4` and `interim-return` (built on top of it), but pushing to `MerylCode/philup` failed with 403. Get collaborator access, or push to a fork and open a PR.

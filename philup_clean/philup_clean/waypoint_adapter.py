@@ -185,8 +185,8 @@ def main():
     try:
         node.run()
     finally:
-        node._cmd.publish(Twist())
         node.runlog.close()
+        node._cmd.publish(Twist())
         GPIO.cleanup()
         rclpy.shutdown()
 

@@ -159,6 +159,8 @@ def main():
                  for r in csv.DictReader(open(a.track)) if r['x']]
         for p, q in zip(track, track[1:]):
             line(p, q, (220, 0, 180), 0.6)
+        if track:
+            dot(*track[-1], s * 0.6, (220, 0, 180))   # latest position
         print(f'track: {len(track)} samples from {a.track}')
 
     write_png(a.output, W, H, rgb)
