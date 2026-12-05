@@ -312,6 +312,26 @@ Leave A and B running. With the robot on the ramp, run the **initialize** step, 
 
 ---
 
+## Debugging a cleaning run
+
+The waypoint adapter logs **one line when each waypoint starts and a summary when it ends**. The summary gives:
+
+- the time taken, and how far off the target the robot finished;
+- the distance driven compared with the straight-line distance, which shows overshoot;
+- the **total degrees turned**, and the time spent spinning in place.
+
+Waypoints with more than 300° of turning are logged as warnings starting with `SPIN`. Waypoint numbers (`wp #N`) are positions in `waypoints.json`, counting from 0. If Nav2 skipped any waypoints, the adapter says so at the end of the leg.
+
+Each run also writes a 10 Hz trace to `~/philup_logs/run_<date>_<time>.csv` on the robot, with the target, the robot's map pose and the velocity commands. To draw the path the robot actually drove on top of the plan, run this on your laptop:
+
+```powershell
+scp "philup@philup.wifi.local.cmu.edu:philup_logs/run_*.csv" .
+python plot_waypoints.py --map map.yaml --waypoints waypoints.json --ramp ramp_pose.json --track <run_file>.csv --output run_plot.png
+start run_plot.png
+```
+
+---
+
 ## Eye LEDs
 
 The eyes are 14 NeoPixels, two 7-LED eyes, on GPIO 18. They are driven by `eyes_node`, which listens on the `/eyes` topic. It takes two terminals: one runs the node, and the other sends it patterns.

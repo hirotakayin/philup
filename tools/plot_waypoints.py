@@ -7,9 +7,11 @@ Legend: green = start, red = end, route lines = blue for the first leg, then
         green/orange/purple after each mid-route drop-off, orange dots = sweeping,
         purple = dropoff, cyan arrow = ramp pose,
         red box = ramp keep-out (treated as a wall),
-        red outline = no-sweep square around home.
+        red outline = no-sweep square around home,
+        thin magenta line = where the robot actually drove (--track run CSV
+        from ~/philup_logs on the robot).
 """
-import argparse, json, math, os, struct, zlib
+import argparse, csv, json, math, os, struct, zlib
 
 
 def read_yaml(path):
@@ -59,6 +61,7 @@ def main():
     ap.add_argument('--ramp')
     ap.add_argument('--zone', help='ramp_zone.json from the planner '
                     '(default: next to the waypoints file, if present)')
+    ap.add_argument('--track', help='run_*.csv from ~/philup_logs: draw the path actually driven')
     ap.add_argument('--output', default='waypoints_plot.png')
     ap.add_argument('--scale', type=int, default=8)
     a = ap.parse_args()
@@ -150,6 +153,13 @@ def main():
         q = (p[0] + L * math.cos(r['yaw']), p[1] - L * math.sin(r['yaw']))
         line(p, q, (0, 190, 210), 2)
         dot(*p, s * 0.6, (0, 190, 210))
+
+    if a.track:
+        track = [to_px(float(r['x']), float(r['y']))
+                 for r in csv.DictReader(open(a.track)) if r['x']]
+        for p, q in zip(track, track[1:]):
+            line(p, q, (220, 0, 180), 0.6)
+        print(f'track: {len(track)} samples from {a.track}')
 
     write_png(a.output, W, H, rgb)
     print(f'{len(wps)} waypoints -> {a.output} ({W}x{H})')

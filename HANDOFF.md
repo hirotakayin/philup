@@ -21,7 +21,7 @@ Everything below was written and checked on a laptop **without** a robot. It's s
 **To deploy:** do the same as section 0, but also copy `waypoint_adapter.py` and `yeehaw.py`:
 
 ```powershell
-scp philup_clean/philup_clean/coverage_planner.py philup_clean/philup_clean/waypoint_adapter.py philup_clean/philup_clean/yeehaw.py philup@philup.wifi.local.cmu.edu:~/ros2_ws/src/philup_clean/philup_clean/
+scp philup_clean/philup_clean/coverage_planner.py philup_clean/philup_clean/waypoint_adapter.py philup_clean/philup_clean/yeehaw.py philup_clean/philup_clean/run_logger.py philup_clean/philup_clean/eyes_node.py philup@philup.wifi.local.cmu.edu:~/ros2_ws/src/philup_clean/philup_clean/
 ```
 
 Then rebuild, rerun the planner, and preview the route. Check that it's blue, then green, and that the legs are roughly equal.
