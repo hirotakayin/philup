@@ -213,6 +213,8 @@ class Yeehaw:
 
         target_yaw = self._yaw if self._yaw is not None else 0.0
         start = (self._x, self._y) if self._x is not None else None
+        self._log.info(f'climb heading locked to current odom heading '
+                       f'{math.degrees(target_yaw):.1f} deg')
         self._climb_to_switch(target_yaw, realign=False)
 
         time.sleep(1.0)

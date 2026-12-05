@@ -320,7 +320,10 @@ The waypoint adapter logs **one line when each waypoint starts and a summary whe
 - the distance driven compared with the straight-line distance, which shows overshoot;
 - the **total degrees turned**, and the time spent spinning in place.
 
-Waypoints with more than 300° of turning are logged as warnings starting with `SPIN`. Waypoint numbers (`wp #N`) are positions in `waypoints.json`, counting from 0. If Nav2 skipped any waypoints, the adapter says so at the end of the leg.
+Waypoints with more than 300° of turning are logged as warnings starting with `SPIN`. Waypoint numbers (`wp #N`) are positions in `waypoints.json`, counting from 0. It also logs:
+
+- **`JUMP` warnings** when the heading or position changes faster than the robot was commanded to move. Each says whether the jump came from **odometry** (the gyro or the wheels, via the driver) or from an **AMCL correction**.
+- **`At ramp: ... off by X deg`** just before every drop-off. Nav2 counts the robot as arrived anywhere within ±28.6° (`yaw_goal_tolerance: 0.5`), and yeehaw climbs along whatever heading it starts at. If Nav2 skipped any waypoints, the adapter says so at the end of the leg.
 
 Each run also writes a 10 Hz trace to `~/philup_logs/run_<date>_<time>.csv` on the robot, with the target, the robot's map pose and the velocity commands. To draw the path the robot actually drove on top of the plan, run this on your laptop:
 
