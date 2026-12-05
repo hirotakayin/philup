@@ -3,7 +3,8 @@
 
 usage: python plot_waypoints.py --map map.yaml --waypoints waypoints.json
                                 [--ramp ramp_pose.json] [--output waypoints_plot.png] [--scale 8]
-Legend: green = start, red = end, blue line = route, orange dots = sweeping,
+Legend: green = start, red = end, route lines = blue for the first leg, then
+        green/orange/purple after each mid-route drop-off, orange dots = sweeping,
         purple = dropoff, cyan arrow = ramp pose,
         red box = ramp keep-out (treated as a wall),
         red outline = no-sweep square around home.
@@ -127,8 +128,13 @@ def main():
 
     wps = json.load(open(a.waypoints))
     pts = [to_px(p['x'], p['y']) for p in wps]
-    for p, q in zip(pts, pts[1:]):
-        line(p, q, (40, 90, 220))
+    # one colour per leg (a leg ends at each drop-off = trip home to empty)
+    leg_cols = [(40, 90, 220), (0, 150, 70), (200, 110, 0), (150, 50, 200)]
+    leg = 0
+    for (p, q), wp in zip(zip(pts, pts[1:]), wps):
+        line(p, q, leg_cols[leg % len(leg_cols)])
+        if wp.get('action') == 'dropoff':
+            leg += 1
     for p, wp in zip(pts, wps):
         col = {'sweeping': (240, 140, 0), 'dropoff': (150, 50, 200)}.get(wp.get('action'), (40, 90, 220))
         dot(*p, s * 0.35, col)
@@ -144,7 +150,15 @@ def main():
         dot(*p, s * 0.6, (0, 190, 210))
 
     write_png(a.output, W, H, rgb)
+    legs, n = [], 0
+    for wp in wps:
+        if wp.get('action') == 'dropoff':
+            legs.append(n); n = 0
+        else:
+            n += 1
     print(f'{len(wps)} waypoints -> {a.output} ({W}x{H})')
+    print(f'{len(legs)} drop-off(s); waypoints per leg: {legs}  '
+          '(leg colours: blue, green, orange, purple)')
 
 
 if __name__ == '__main__':

@@ -6,6 +6,36 @@ Everything below was written and checked on a laptop **without** a robot. It's s
 
 ---
 
+## 0b. New (branch `interim-return`): empty the bin halfway through
+
+**What it does:** the planner inserts a trip home halfway through the route (`interim_returns`, default 1). The waypoint adapter drives the route in legs. At each mid-route drop-off it navigates home, runs yeehaw, **reverses back to the start of the climb**, re-publishes the home pose to AMCL, and continues with the next leg.
+
+**Why it reverses back to home:** yeehaw only backs off 0.65 m from the ramp switch. That can leave the robot inside the inflated ramp keep-out zone, where Nav2 can't plan a path out.
+
+**Other changes:**
+
+- The adapter now **stops the run (eyes `lost`)** if it can't reach the ramp, instead of running yeehaw from wherever it is.
+- The adapter creates one `Yeehaw` for the whole run, instead of one per drop-off.
+- The plot colours each leg differently and prints the waypoint count per leg.
+
+**To deploy:** do the same as section 0, but also copy `waypoint_adapter.py` and `yeehaw.py`:
+
+```powershell
+scp philup_clean/philup_clean/coverage_planner.py philup_clean/philup_clean/waypoint_adapter.py philup_clean/philup_clean/yeehaw.py philup@philup.wifi.local.cmu.edu:~/ros2_ws/src/philup_clean/philup_clean/
+```
+
+Then rebuild, rerun the planner, and preview the route. Check that it's blue, then green, and that the legs are roughly equal.
+
+**Watch on the first run:**
+
+- [ ] After the mid-route tip, the robot backs down to about where it started the climb, then heads out through the side exit point.
+- [ ] Localization stays good after the re-localize. If the robot is noticeably off home when it re-localizes, the pose will be wrong. In that case, remove the `_relocalize` call in `waypoint_adapter.py` and let AMCL track on its own.
+- [ ] The run still ends with yeehaw and the eyes going to party.
+
+Tested on a laptop only: the planner ran with stubbed ROS on the old map, and the adapter and yeehaw were syntax-checked. **Not tested on the robot.**
+
+---
+
 ## 0. Fix: route drives onto the ramp (do this first)
 
 **Symptom:** the first waypoints, and Nav2's paths, go over the ramp. The low half of the ramp is invisible to the 2D lidar, so the map shows it as free floor. The planner's only exclusion was a 0.7 m square centred on home, not the ramp ahead of it.

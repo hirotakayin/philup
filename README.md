@@ -195,6 +195,8 @@ It should report the number of waypoints it saved. `obstacle_clearance` sets how
 
 For example: `... -p ramp_gap:=0.35 -p ramp_length:=0.7 -p ramp_width:=0.5`.
 
+**Mid-route emptying.** By default, the planner adds **one trip home to empty the bin halfway through the route**. It splits the route at a row boundary near the middle, choosing the row end closest to home. At that point the robot goes home through the exit point, runs the drop-off, reverses back to home, re-localizes, and carries on. Set the number of trips with `-p interim_returns:=N`. `0` means it only empties at the end, as before.
+
 ---
 
 ## 4. Check the route on your laptop
@@ -227,6 +229,7 @@ start waypoints_plot.png
 - The cyan dot with an arrow is the ramp pose and the direction it faces.
 - The **filled red box** is the ramp keep-out, which both the route and Nav2 treat as a wall. It should cover the real ramp.
 - The **red outline** is the no-sweep square around home.
+- The route is **blue** until the mid-route drop-off and **green** after it. The script also prints the number of waypoints in each leg, e.g. `waypoints per leg: [10, 11]`.
 
 **What to do if it looks wrong:**
 

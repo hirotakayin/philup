@@ -36,6 +36,10 @@ class CoveragePlanner(Node):
         # Also write map_keepout.pgm/.yaml (ramp painted as a wall) next to the
         # map so Nav2 plans around the ramp too. nav.launch.py prefers it.
         self.declare_parameter('write_keepout_map', True)
+        # Mid-route trips home to empty the bin. Each is inserted at a row
+        # boundary near an even split of the route, preferring the row end
+        # closest to home. 0 = only empty at the end.
+        self.declare_parameter('interim_returns', 1)
 
         map_path    = self.get_parameter('map_path').get_parameter_value().string_value
         output_path = self.get_parameter('output_path').get_parameter_value().string_value
@@ -47,6 +51,7 @@ class CoveragePlanner(Node):
         self.ramp_gap = self.get_parameter('ramp_gap').get_parameter_value().double_value
         self.ramp_length = self.get_parameter('ramp_length').get_parameter_value().double_value
         self.ramp_width = self.get_parameter('ramp_width').get_parameter_value().double_value
+        self.interim_returns = max(0, self.get_parameter('interim_returns').get_parameter_value().integer_value)
         write_keepout = self.get_parameter('write_keepout_map').get_parameter_value().bool_value
         if not ramp_file:
             raise ValueError('Set ramp_file to the saved map-frame ramp pose JSON')
@@ -169,11 +174,18 @@ class CoveragePlanner(Node):
         heading_axis = map_yaw + math.atan2(-d_row, d_col)
         seg_spacing_cells = max(1.0, waypoint_spacing / resolution)
 
-        waypoints = [dict(x=ramp_x, y=ramp_y, yaw=ramp_yaw, action='none')]
+        home = dict(x=ramp_x, y=ramp_y, yaw=ramp_yaw, action='none')
+        dropoff = dict(x=ramp_x, y=ramp_y, yaw=ramp_yaw, action='dropoff')
+        leave, approach = [], []
         if exit_pt is not None:
             ex, ey = exit_pt
-            waypoints.append(dict(x=ex, y=ey, yaw=math.atan2(ey - ramp_y, ex - ramp_x),
-                                  action='none'))
+            # leave home sideways via the exit point; come back the same way
+            leave = [dict(x=ex, y=ey, yaw=math.atan2(ey - ramp_y, ex - ramp_x),
+                          action='none')]
+            approach = [dict(x=ex, y=ey, yaw=math.atan2(ramp_y - ey, ramp_x - ex),
+                             action='none')]
+
+        waypoints = []   # sweep only; each tagged with its row for splitting
         forward = True
         row_count = 0
         s = s_min
@@ -203,7 +215,8 @@ class CoveragePlanner(Node):
                         r, c = int(srows[k]), int(scols[k])
                         action = 'none' if j == 0 else 'sweeping'
                         waypoints.append(dict(x=float(wx[r, c]), y=float(wy[r, c]),
-                                              yaw=heading, action=action))
+                                              yaw=heading, action=action,
+                                              _row=row_count))
                 forward = not forward
                 row_count += 1
             s += row_step
@@ -211,21 +224,58 @@ class CoveragePlanner(Node):
             raise ValueError('No sweep rows remain after applying clearance')
 
         # Drop consecutive waypoints closer than min_waypoint_spacing.
-        pruned = [waypoints[0]]
-        for wp in waypoints[1:]:
-            if math.hypot(wp['x'] - pruned[-1]['x'], wp['y'] - pruned[-1]['y']) < min_waypoint_spacing:
+        prev = (leave or [home])[-1]
+        pruned = []
+        for wp in waypoints:
+            if math.hypot(wp['x'] - prev['x'], wp['y'] - prev['y']) < min_waypoint_spacing:
                 continue
             pruned.append(wp)
-        waypoints = pruned
+            prev = wp
 
-        if exit_pt is not None:
-            # Come home the same way we left: via the side point, facing home.
-            ex, ey = exit_pt
-            waypoints.append(dict(x=ex, y=ey, yaw=math.atan2(ramp_y - ey, ramp_x - ex),
-                                  action='none'))
-        waypoints.append(dict(x=ramp_x, y=ramp_y, yaw=ramp_yaw, action='dropoff'))
-        self.get_logger().info(f'Generated {len(waypoints)} waypoints across {row_count} rows')
-        return waypoints
+        rows_wps = {}
+        for wp in pruned:
+            rows_wps.setdefault(wp.pop('_row'), []).append(wp)
+        rows_wps = [rows_wps[k] for k in sorted(rows_wps)]
+
+        breaks = self.pick_returns(rows_wps, ramp_x, ramp_y)
+        trip = approach + [dropoff] + leave   # home to empty, then back out
+        out = [home] + leave
+        for k, row in enumerate(rows_wps):
+            out += row
+            if k in breaks:
+                out += [dict(w) for w in trip]
+        out += approach + [dict(dropoff)]
+        self.get_logger().info(
+            f'Generated {len(out)} waypoints across {row_count} rows, '
+            f'{len(breaks)} mid-route drop-off(s)'
+            + (f' after row(s) {", ".join(str(b + 1) for b in sorted(breaks))}' if breaks else ''))
+        return out
+
+    def pick_returns(self, rows_wps, hx, hy):
+        """Row indices after which to go home and empty (mid-route)."""
+        n, nrows = self.interim_returns, len(rows_wps)
+        if n <= 0 or nrows < 2:
+            if n > 0:
+                self.get_logger().warn('Too few rows for a mid-route drop-off; skipping')
+            return set()
+        cum, total = [], 0
+        for row in rows_wps:
+            total += len(row)
+            cum.append(total)
+        chosen = set()
+        for i in range(1, n + 1):
+            target = total * i / (n + 1)
+            cands = [k for k in range(nrows - 1) if k not in chosen]
+            if not cands:
+                break
+            mid = min(cands, key=lambda k: abs(cum[k] - target))
+            # among boundaries within 20% of the route of the even split
+            # (counted in waypoints), take the row end nearest home
+            near = [k for k in cands if abs(cum[k] - target) <= 0.2 * total] or [mid]
+            best = min(near, key=lambda k: math.hypot(rows_wps[k][-1]['x'] - hx,
+                                                       rows_wps[k][-1]['y'] - hy))
+            chosen.add(best)
+        return chosen
 
     def find_exit(self, safe_mask, wx, wy, u, v):
         """Nearest safe cell beside (or behind) home, never ahead of it."""

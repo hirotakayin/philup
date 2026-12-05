@@ -43,6 +43,39 @@ class Yeehaw:
         else:
             time.sleep(dt)
 
+    def pose(self):
+        """Current odom (x, y, yaw), or None before the first /odom message."""
+        if self._x is None or self._yaw is None:
+            return None
+        return self._x, self._y, self._yaw
+
+    def reverse_to(self, start, timeout=8.0):
+        """After a drop-off, keep backing straight down the ramp line until
+        we're back where the climb started (odom), so Nav2 can plan from home
+        instead of from the edge of the ramp keep-out zone."""
+        from geometry_msgs.msg import Twist
+        if start is None or self.pose() is None:
+            self._log.warn('reverse_to: no odom - skipping')
+            return
+        sx, sy, syaw = start
+        end = time.time() + timeout
+        while time.time() < end:
+            # how far ahead of the start point we still are, along the ramp line
+            ahead = (self._x - sx) * math.cos(syaw) + (self._y - sy) * math.sin(syaw)
+            if ahead <= 0.02:
+                break
+            msg = Twist()
+            msg.linear.x = REV_SPEED
+            err = self._angle_diff(syaw, self._yaw)
+            if abs(err) > YAW_DEADBAND_RAD:
+                msg.angular.z = max(-0.50, min(0.50, 2.0 * err))
+            self._pub.publish(msg)
+            self._spin_step(0.05)
+        for _ in range(3):
+            self._pub.publish(Twist())
+            self._spin_step(0.05)
+        self._log.info('back at the start of the climb')
+
     def _set_servo(self, angle):
         msg = Int32()
         msg.data = angle
