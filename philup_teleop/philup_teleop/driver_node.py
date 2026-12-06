@@ -2,11 +2,12 @@
 import rclpy
 from rclpy.node import Node
 from geometry_msgs.msg import Twist, TransformStamped
-from std_msgs.msg import Int32
+from std_msgs.msg import Float32MultiArray, Int32
 from nav_msgs.msg import Odometry
 from tf2_ros import TransformBroadcaster
 from Rosmaster_Lib import Rosmaster
 import math
+import time
 
 GYRO_SIGN = -1.0
 LINEAR_SCALE = 0.74
@@ -26,6 +27,8 @@ class YahboomDriver(Node):
         self.sub = self.create_subscription(Twist, '/cmd_vel', self.cmd_vel_cb, 10)
         self.servo_sub = self.create_subscription(Int32, '/ramp_servo', self.servo_cb, 10)
         self.odom_pub = self.create_publisher(Odometry, '/odom', 10)
+        # [target L, target R, measured L, measured R (m/s), pwm L, pwm R, loop dt (s)]
+        self.wheel_pub = self.create_publisher(Float32MultiArray, '/wheel_debug', 10)
         self.br = TransformBroadcaster(self)
 
         self.target_left = 0.0
@@ -37,6 +40,8 @@ class YahboomDriver(Node):
         self.x = 0.0
         self.y = 0.0
         self.th = 0.0
+        time.sleep(0.5)   # let the receive thread get a first attitude report
+        self.yaw0 = self.car.get_imu_attitude_data()[2]   # odom starts at heading 0
         self.last_time = self.get_clock().now()
         self.last_cmd_time = self.last_time
         self.create_timer(0.05, self.control_and_odom_loop)
@@ -67,9 +72,9 @@ class YahboomDriver(Node):
 
     def control_and_odom_loop(self):
         now = self.get_clock().now()
-        dt = (now - self.last_time).nanoseconds / 1e9
+        raw_dt = (now - self.last_time).nanoseconds / 1e9
         self.last_time = now
-        dt = max(1e-3, min(dt, MAX_DT))
+        dt = max(1e-3, min(raw_dt, MAX_DT))
 
         try:
             m1, m2, _, _ = self.car.get_motor_encoder()
@@ -91,6 +96,9 @@ class YahboomDriver(Node):
         pwm_left, self.int_left = self._compute_pwm(self.target_left, meas_left, self.int_left, dt)
         pwm_right, self.int_right = self._compute_pwm(self.target_right, meas_right, self.int_right, dt)
         self.car.set_motor(pwm_right, -pwm_left, 0, 0)
+        self.wheel_pub.publish(Float32MultiArray(data=[
+            float(v) for v in (self.target_left, self.target_right, meas_left, meas_right,
+                               pwm_left, pwm_right, raw_dt)]))
 
         try:
             _, vy, _ = self.car.get_motion_data()
@@ -99,7 +107,9 @@ class YahboomDriver(Node):
             gz *= GYRO_SIGN
             if abs(gz) < GYRO_DEADBAND:
                 gz = 0.0
-            self.th += gz * dt
+            # heading from the board's fused yaw: integrating gz ourselves
+            # over-counted slow turns by up to ~6%. Left (CCW) = up, as before.
+            self.th = math.radians(self.car.get_imu_attitude_data()[2] - self.yaw0)
         except Exception:
             vx = 0.0
             gz = 0.0

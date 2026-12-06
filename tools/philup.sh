@@ -89,7 +89,6 @@ plan() {
 cancel_nav() {  # each ros2 CLI call takes seconds on the Pi, so run them together
   ros2 service call /follow_waypoints/_action/cancel_goal action_msgs/srv/CancelGoal "{}" >/dev/null 2>&1 &
   ros2 service call /navigate_to_pose/_action/cancel_goal action_msgs/srv/CancelGoal "{}" >/dev/null 2>&1 &
-  ros2 topic pub --once /cmd_vel geometry_msgs/msg/Twist '{}' >/dev/null 2>&1 &
   wait
 }
 
@@ -164,7 +163,7 @@ TXT
     ros2 run philup_clean record_ramp save "$M/ramp_pose.json" || die "Ramp save failed"
     say "Saving map"
     for i in 1 2 3; do
-      ros2 run nav2_map_server map_saver_cli -f "$M/map" --ros-args -p free_thresh_default:=0.196 && break
+      ros2 run nav2_map_server map_saver_cli -f "$M/map" --ros-args -p free_thresh_default:=0.196 -p save_map_timeout:=10.0 && break
       [ "$i" = 3 ] && die "Map save failed 3 times"
       warn "Map save failed, retrying ($i/3)"; sleep 2
     done

@@ -3,16 +3,11 @@ from launch_ros.actions import Node
 import os
 
 MAP_DIR = os.path.expanduser('~/ros2_ws/src/philup_clean/map')
-# The planner writes map_keepout.* (ramp painted as a wall). Use it only if it
-# was made from the current map, so a fresh SLAM map never gets an old ramp.
-# (The planner writes the .pgm and .yaml together, so checking the .pgm is enough.)
-_keep_pgm = os.path.join(MAP_DIR, 'map_keepout.pgm')
-_map_pgm = os.path.join(MAP_DIR, 'map.pgm')
-if (os.path.exists(_keep_pgm) and os.path.exists(_map_pgm)
-        and os.path.getmtime(_keep_pgm) >= os.path.getmtime(_map_pgm)):
-    MAP_YAML = os.path.join(MAP_DIR, 'map_keepout.yaml')
-else:
-    MAP_YAML = os.path.join(MAP_DIR, 'map.yaml')
+# map_keepout (planner output, ramp painted as a wall), but only if made from the
+# current map, so a fresh SLAM map never gets an old ramp
+_keep, _map = (os.path.join(MAP_DIR, n + '.pgm') for n in ('map_keepout', 'map'))
+_fresh = os.path.exists(_keep) and os.path.exists(_map) and os.path.getmtime(_keep) >= os.path.getmtime(_map)
+MAP_YAML = os.path.join(MAP_DIR, ('map_keepout' if _fresh else 'map') + '.yaml')
 print(f'[nav.launch] using map: {MAP_YAML}')
 AMCL_PARAMS = os.path.expanduser('~/ros2_ws/src/philup_clean/config/amcl_params.yaml')
 NAV2_PARAMS = os.path.expanduser('~/ros2_ws/src/philup_clean/config/nav2_params.yaml')

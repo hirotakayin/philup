@@ -1,6 +1,7 @@
 import RPi.GPIO as GPIO
 import math
 import time
+from geometry_msgs.msg import Twist
 from nav_msgs.msg import Odometry
 from std_msgs.msg import Int32
 
@@ -45,7 +46,6 @@ class Yeehaw:
 
     def _reverse_cmd(self, target_yaw):
         """Twist for backing down the ramp line, steering back onto target_yaw."""
-        from geometry_msgs.msg import Twist
         msg = Twist()
         msg.linear.x = REV_SPEED
         if self._yaw is not None:
@@ -69,7 +69,6 @@ class Yeehaw:
         return False
 
     def _pulse_drive(self, linear_x, duration, target_yaw, attempt):
-        from geometry_msgs.msg import Twist
         end = time.time() + duration
         while time.time() < end:
             if linear_x > 0 and self._switch_pressed():
@@ -98,7 +97,6 @@ class Yeehaw:
         return False
 
     def _recover_from_wall(self, target_yaw, attempt, reason='wall stall'):
-        from geometry_msgs.msg import Twist
         self._log.warn(f'{reason} - running 2x back(1.0s)/forward(0.8s) alignment cycles')
         for _ in range(4):
             self._pub.publish(Twist())
@@ -114,7 +112,6 @@ class Yeehaw:
         return False
 
     def _climb_to_switch(self, target_yaw, realign=False):
-        from geometry_msgs.msg import Twist
         climb_start_t = time.time()
         check_t = climb_start_t
         log_t = climb_start_t
@@ -157,7 +154,7 @@ class Yeehaw:
                     break
                 continue
 
-            if self._yaw is not None and abs(err) > 0.087 and (now - climb_start_t) >= 2.0:
+            if self._yaw is not None and abs(err) > 0.157 and (now - climb_start_t) >= 2.0:  # 9 deg
                 if yaw_bad_since is None:
                     yaw_bad_since = now
                 elif (now - yaw_bad_since) >= 1.0:
@@ -202,9 +199,8 @@ class Yeehaw:
 
         self._pub.publish(Twist())
 
-    def _turn_to(self, yaw, tol=0.05, timeout=6.0):
+    def _turn_to(self, yaw, tol=0.05, timeout=10.0):
         """Turn in place to odom heading `yaw` (within tol rad)."""
-        from geometry_msgs.msg import Twist
         end = time.time() + timeout
         while self._yaw is not None and time.time() < end:
             err = self._angle_diff(yaw, self._yaw)
@@ -217,12 +213,9 @@ class Yeehaw:
         self._pub.publish(Twist())
 
     def run(self, back_to_start=False, yaw_offset=0.0):
-        """Climb, tip, roll down REV_DISTANCE_M. With back_to_start, keep
-        reversing until back where the climb started (odom), e.g. so Nav2 can
-        plan from home again mid-route instead of from the ramp's edge.
-        yaw_offset: turn this much (rad) first and climb along that heading,
-        e.g. the error vs the ramp's real heading; 0 = climb as currently facing."""
-        from geometry_msgs.msg import Twist
+        """Turn yaw_offset rad, climb, tip, roll down; with back_to_start keep
+        reversing to where the climb started (odom). Returns the heading change
+        (rad) since the top, where the ramp squares the robot up."""
         self._set_servo(0)
         for _ in range(6):
             self._spin_step(0.05)
@@ -234,6 +227,7 @@ class Yeehaw:
         if yaw_offset:
             self._turn_to(target_yaw)
         self._climb_to_switch(target_yaw, realign=False)
+        top_yaw = self._yaw
 
         time.sleep(1.0)
         self._set_servo(110)
@@ -309,13 +303,13 @@ class Yeehaw:
                 self._pub.publish(Twist())
                 self._spin_step(0.05)
             self._log.info('back at the start of the climb')
+        return self._angle_diff(self._yaw, top_yaw) if None not in (top_yaw, self._yaw) else 0.0
 
 
 def main():
     """Run the ramp drop-off on its own: ros2 run philup_clean yeehaw_node"""
     import rclpy
     from rclpy.node import Node
-    from geometry_msgs.msg import Twist
 
     rclpy.init()
     node = Node('yeehaw_node')

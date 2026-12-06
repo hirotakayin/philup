@@ -6,7 +6,7 @@ import yaml
 import json
 import os
 import math
-from itertools import accumulate
+from itertools import combinations
 from scipy.ndimage import binary_erosion
 
 # Half-size of the no-sweep square around home (m).
@@ -43,9 +43,7 @@ class CoveragePlanner(Node):
         # Also write map_keepout.pgm/.yaml (ramp painted as a wall) next to the
         # map so Nav2 plans around the ramp too. nav.launch.py prefers it.
         self.declare_parameter('write_keepout_map', True)
-        # Mid-route trips home to empty the bin. Each is inserted at a row
-        # boundary near an even split of the route, preferring the row end
-        # closest to home. 0 = only empty at the end.
+        # Mid-route trips home to empty the bin (legs of ~equal metres; 0 = only at the end)
         self.declare_parameter('interim_returns', 1)
 
         map_path    = self.get_parameter('map_path').get_parameter_value().string_value
@@ -97,11 +95,9 @@ class CoveragePlanner(Node):
             self.write_keepout_map(map_path, *keepout)
 
     def generate_path(self, map_path, robot_width, clearance, ramp_x, ramp_y, ramp_yaw,
-                      waypoint_spacing=1.0, min_waypoint_spacing=0.1,
-                      ramp_box=(0.30, 0.80, 0.45), interim_returns=1,
-                      min_segment_length=0.25):
-        """Returns (waypoints, keep-out zones for the plot, (map data, map
-        meta, ramp mask) for write_keepout_map)."""
+                      waypoint_spacing, min_waypoint_spacing, ramp_box, interim_returns,
+                      min_segment_length):
+        """-> (waypoints, plot zones, (data, meta, ramp_rect) for write_keepout_map)."""
         yaml_path = map_path.replace('.pgm', '.yaml')
         with open(yaml_path, 'r') as f:
             meta = yaml.safe_load(f)
@@ -187,7 +183,7 @@ class CoveragePlanner(Node):
         seg_spacing_cells = max(1.0, waypoint_spacing / resolution)
 
         home = dict(x=ramp_x, y=ramp_y, yaw=ramp_yaw, action='none')
-        dropoff = dict(x=ramp_x, y=ramp_y, yaw=ramp_yaw, action='dropoff')
+        dropoff = dict(home, action='dropoff')
         leave, approach = [], []
         if exit_pt is not None:
             ex, ey = exit_pt
@@ -209,7 +205,7 @@ class CoveragePlanner(Node):
         forward = abs(h_t - t_min) <= abs(h_t - t_max)
         min_seg_cells = min_segment_length / resolution
 
-        rows_wps = []   # sweep waypoints, one list per row
+        sweep = []
         row_count = 0
         for s in s_values:
             ts = np.arange(t_min, t_max + 1.0)
@@ -223,7 +219,6 @@ class CoveragePlanner(Node):
             segments = [g for g in np.split(idx, np.flatnonzero(np.diff(idx) > 1) + 1)
                         if len(g) and g[-1] - g[0] >= min_seg_cells]
             if segments:
-                row = []
                 if not forward:
                     segments = segments[::-1]
                 heading = heading_axis + (0.0 if forward else math.pi)
@@ -238,79 +233,66 @@ class CoveragePlanner(Node):
                         k = int(round(kf))
                         r, c = int(srows[k]), int(scols[k])
                         action = 'none' if j == 0 else 'sweeping'
-                        row.append(dict(x=float(wx[r, c]), y=float(wy[r, c]),
-                                        yaw=heading, action=action))
-                rows_wps.append(row)
+                        sweep.append(dict(x=float(wx[r, c]), y=float(wy[r, c]),
+                                          yaw=heading, action=action))
                 forward = not forward
                 row_count += 1
         if not row_count:
             raise ValueError('No sweep rows remain after applying clearance')
 
         # Drop consecutive waypoints closer than min_waypoint_spacing.
-        prev = (leave or [home])[-1]
-        for row in rows_wps:
-            kept = []
-            for wp in row:
-                if math.hypot(wp['x'] - prev['x'], wp['y'] - prev['y']) >= min_waypoint_spacing:
-                    kept.append(wp)
-                    prev = wp
-            row[:] = kept
-        rows_wps = [row for row in rows_wps if row]
-
-        breaks = self.pick_returns(rows_wps, (leave or [home])[-1], ramp_x, ramp_y,
-                                   interim_returns)
+        start = prev = (leave or [home])[-1]
+        kept = []
+        for wp in sweep:
+            if math.hypot(wp['x'] - prev['x'], wp['y'] - prev['y']) >= min_waypoint_spacing:
+                kept.append(wp)
+                prev = wp
+        sweep = kept
+        breaks = self.pick_returns(sweep, start, ramp_x, ramp_y, interim_returns)
         trip = approach + [dropoff] + leave   # home to empty, then back out
         out = [home] + leave
-        for k, row in enumerate(rows_wps):
-            out += row
+        for k, wp in enumerate(sweep):
+            out.append(wp)
             if k in breaks:
-                out += trip
+                out += trip + [dict(wp)]   # back to the same spot, so no gap
         out += approach + [dropoff]
-        self.get_logger().info(
-            f'Generated {len(out)} waypoints across {row_count} rows, '
-            f'{len(breaks)} mid-route drop-off(s)'
-            + (f' after row(s) {", ".join(str(b + 1) for b in sorted(breaks))}' if breaks else ''))
+        self.get_logger().info(f'Generated {len(out)} waypoints across {row_count} rows; mid-route '
+                               f'drop-offs after sweep waypoint(s) {sorted(b + 1 for b in breaks)} '
+                               f'of {len(sweep)}')
         return out, zones, (data, meta, ramp_rect)
 
-    def pick_returns(self, rows_wps, start, hx, hy, n):
-        """Row indices after which to go home and empty (mid-route), splitting
-        the route evenly by distance driven (metres), not waypoint count."""
-        nrows = len(rows_wps)
-        if n <= 0 or nrows < 2:
-            if n > 0:
-                self.get_logger().warn('Too few rows for a mid-route drop-off; skipping')
+    def pick_returns(self, sweep, start, hx, hy, n):
+        """Sweep waypoint indices after which to go home and empty (mid-route).
+        Tries every set of n break points and keeps the one whose legs, trips
+        home and back included, are most even in metres. Breaks can fall
+        mid-row: the robot comes back to the same waypoint and finishes the row."""
+        n = min(n, len(sweep) - 1)
+        if n <= 0:
             return set()
-        lengths, prev = [], start
-        for row in rows_wps:   # each row's length includes the hop into it
-            d = 0.0
-            for wp in row:
-                d += math.hypot(wp['x'] - prev['x'], wp['y'] - prev['y'])
-                prev = wp
-            lengths.append(d)
-        cum = list(accumulate(lengths))
-        total = cum[-1]
-        chosen = set()
-        for i in range(1, n + 1):
-            target = total * i / (n + 1)
-            cands = [k for k in range(nrows - 1) if k not in chosen]
-            if not cands:
-                break
-            mid = min(cands, key=lambda k: abs(cum[k] - target))
-            # among boundaries within 20% of the route of the even split,
-            # take the row end nearest home
-            near = [k for k in cands if abs(cum[k] - target) <= 0.2 * total] or [mid]
-            best = min(near, key=lambda k: math.hypot(rows_wps[k][-1]['x'] - hx,
-                                                       rows_wps[k][-1]['y'] - hy))
-            chosen.add(best)
-        return chosen
+        cum, d, prev = [], 0.0, start
+        for wp in sweep:
+            d += math.hypot(wp['x'] - prev['x'], wp['y'] - prev['y'])
+            cum.append(d)
+            prev = wp
+        home = [math.hypot(wp['x'] - hx, wp['y'] - hy) for wp in sweep]
+
+        def legs(breaks):
+            # leg = (drive out from home) + sweep + (drive back home)
+            out, first = cum[0], 0
+            for b in list(breaks) + [len(sweep) - 1]:
+                yield out + cum[b] - cum[first] + home[b]
+                out, first = home[b], b   # next leg starts back at waypoint b
+
+        best = min(combinations(range(len(sweep) - 1), n),
+                   key=lambda c: (round(max(legs(c)), 1), sum(home[b] for b in c)))
+        return set(best)
 
     def find_exit(self, safe_mask, wx, wy, u, v):
         """Nearest safe cell beside (or behind) home, never ahead of it."""
         dist = np.hypot(u, v)
+        ring = (dist >= 0.3) & (dist <= 1.0) & safe_mask
         # beside: within +-45 deg of straight left/right; behind as a fallback
-        beside = (np.abs(u) <= np.abs(v)) & (dist >= 0.3) & (dist <= 1.0) & safe_mask
-        behind = (u < 0) & (dist >= 0.3) & (dist <= 1.0) & safe_mask
-        for cand, label in ((beside, 'beside'), (behind, 'behind')):
+        for cand, label in ((ring & (np.abs(u) <= np.abs(v)), 'beside'), (ring & (u < 0), 'behind')):
             if cand.any():
                 d = np.where(cand, dist, np.inf)
                 r, c = np.unravel_index(np.argmin(d), d.shape)

@@ -10,6 +10,7 @@ amcl:
     odom_frame_id: odom
     global_frame_id: map
     laser_model_type: likelihood_field
+    laser_min_range: 0.25   # ignore the robot's own body / rear camera mount
     max_particles: 1000
     min_particles: 500
     update_min_a: 0.2

@@ -1,21 +1,7 @@
 #!/usr/bin/env python3
-"""Run a coverage route from coverage_planner.
-
-The route is a list of waypoints. Every waypoint with action 'dropoff' is a
-trip home to empty the bin: the waypoints before it are driven with Nav2's
-FollowWaypoints, then the robot navigates to the dropoff pose (home, facing
-the ramp) and runs the yeehaw climb/tip/roll-down.
-
-  - Mid-route drop-offs: after yeehaw the robot reverses back to home and
-    re-localizes there, then carries on with the next part of the route.
-  - The last drop-off ends the run (eyes: party).
-
-Old route files with a single final 'dropoff' behave exactly as before.
-
-Debug logging (run_logger.py): a start line and a summary per waypoint
-(overshoot, degrees turned, time spinning in place) and a 10 Hz CSV under
-~/philup_logs/ for tools/plot_waypoints.py --track.
-"""
+"""Run a coverage_planner route. Each 'dropoff' waypoint ends a leg: FollowWaypoints
+the leg, NavigateToPose home, square up, yeehaw. Mid-route drop-offs reverse home
+and re-localize; the last one ends the run. Debug logs/CSV: run_logger.py."""
 import json
 import math
 import sys
@@ -128,12 +114,13 @@ class WaypointAdapter(Node):
                 self.get_logger().info(f'Leg {i}/{n}: sending {len(goal.poses)} waypoints '
                                        f'(route #{first}-#{first + len(leg) - 1})')
                 self._set_eyes('searching')
-                current = [None]
+                current = None
 
-                def on_feedback(fb, leg=leg, first=first, current=current):
+                def on_feedback(fb):
+                    nonlocal current
                     k = fb.feedback.current_waypoint
-                    if k != current[0] and 0 <= k < len(leg):
-                        current[0] = k
+                    if k != current and 0 <= k < len(leg):
+                        current = k
                         self.runlog.begin(f'wp #{first + k}', leg[k])
 
                 res = self._send_and_wait(self._follow, goal, on_feedback)
@@ -156,22 +143,21 @@ class WaypointAdapter(Node):
                 self._set_eyes('lost')
                 return
 
-            # Nav2 calls the goal reached within yaw_goal_tolerance (0.5 rad =
-            # 28.6 deg), so square up to the saved ramp heading before climbing
+            # Nav2 ignores the goal heading (yaw_goal_tolerance 3.14), so
+            # square up to the saved ramp heading before climbing
             off = self.runlog.heading_check('At ramp', dropoff) or 0.0
-            if abs(off) > math.radians(45):
-                self.get_logger().error('Heading too far off to trust - not climbing')
-                self._set_eyes('lost')
-                return
             self.get_logger().info('At ramp, running dropoff')
             self._set_eyes('ramp')
             mid_route = i < n
             self.runlog.begin('yeehaw', dropoff)
-            self._yeehaw.run(back_to_start=mid_route, yaw_offset=-off)
+            turned = self._yeehaw.run(back_to_start=mid_route, yaw_offset=-off)
             self.runlog.end()
             self._cmd.publish(Twist())
             if mid_route:
-                self._relocalize(dropoff)
+                # the ramp's top squares the robot to the saved heading; add the
+                # IMU-measured turn since (wheel slip on the ramp doesn't affect it)
+                self.get_logger().info(f'Turned {math.degrees(turned):+.1f} deg since the top of the ramp')
+                self._relocalize(dict(dropoff, yaw=dropoff.get('yaw', 0.0) + turned))
 
         self._set_eyes('party')
         time.sleep(1.0)  # give the last eyes message time to go out

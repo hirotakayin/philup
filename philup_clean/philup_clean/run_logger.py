@@ -1,26 +1,17 @@
-"""Per-waypoint debug logging for waypoint_adapter.
-
-Console: one line when each waypoint starts and one summary when it ends:
-time taken, how far off the target it finished, distance driven vs straight
-line (overshoot / detours), total degrees turned and time spent spinning in
-place (aggressive 360s), and the peak commanded speeds. Waypoints that turned
-more than SPIN_WARN_DEG are logged as warnings tagged SPIN.
-
-Jumps: if the robot's heading or position changes much faster than it was
-commanded to move (a bump, a carpet edge, a bad AMCL fix), a JUMP warning
-says whether it came from odometry (gyro/wheels via the driver) or from an
-AMCL correction (the map pose moved but odometry didn't).
-
-CSV (~/philup_logs/run_<date>_<time>.csv): 10 Hz samples of the target, the
-robot's map pose (AMCL), its odom pose (driver), AMCL's own uncertainty and
-the /cmd_vel command, for plotting with tools/plot_waypoints.py --track.
+"""Debug logging for waypoint_adapter: a start line and summary per waypoint
+(overshoot, degrees turned, spinning in place -> SPIN), JUMP warnings when the
+pose moves faster than commanded (odom vs AMCL), and a 10 Hz CSV in
+~/philup_logs for tools/plot_waypoints.py --track.
 """
 import csv
 import math
 import os
+import queue
+import threading
 import time
 
 from geometry_msgs.msg import PoseWithCovarianceStamped, Twist
+from std_msgs.msg import Float32MultiArray
 from rclpy.time import Time
 from tf2_ros import Buffer, TransformException, TransformListener
 
@@ -50,15 +41,23 @@ class RunLogger:
         node.create_subscription(Twist, '/cmd_vel', self._on_cmd, 10)
         self._amcl_std = ('', '')   # AMCL's own 1-sigma: position (m), heading (deg)
         node.create_subscription(PoseWithCovarianceStamped, '/amcl_pose', self._on_amcl, 10)
+        self._wheel = [''] * 7      # driver's /wheel_debug, latest
+        node.create_subscription(Float32MultiArray, '/wheel_debug',
+                                 lambda m: setattr(self, '_wheel', [f'{v:.3f}' for v in m.data]), 10)
         self._prev = None           # (map pose, odom pose) at the last sample
 
         log_dir = os.path.expanduser(log_dir)
         os.makedirs(log_dir, exist_ok=True)
         self.path = os.path.join(log_dir, time.strftime('run_%Y%m%d_%H%M%S.csv'))
-        self._file = open(self.path, 'w', newline='')
-        self._csv = csv.writer(self._file)
-        self._csv.writerow(['t', 'label', 'tx', 'ty', 'tyaw', 'x', 'y', 'yaw', 'v_cmd', 'w_cmd',
-                            'odom_x', 'odom_y', 'odom_yaw', 'amcl_xy_std', 'amcl_yaw_std_deg'])
+        # Rows go to the SD card from a background thread: a write that hits
+        # the kernel's 5 s writeback can block for seconds on a slow card, and
+        # this node's thread also runs yeehaw's control loop.
+        self._rows = queue.SimpleQueue()
+        self._writer = threading.Thread(target=self._write_rows, daemon=True)
+        self._writer.start()
+        self._rows.put(['t', 'label', 'tx', 'ty', 'tyaw', 'x', 'y', 'yaw', 'v_cmd', 'w_cmd',
+                            'odom_x', 'odom_y', 'odom_yaw', 'amcl_xy_std', 'amcl_yaw_std_deg',
+                            'tgt_l', 'tgt_r', 'meas_l', 'meas_r', 'pwm_l', 'pwm_r', 'drv_dt'])
         self._t0 = time.monotonic()
         self._cur = None
         node.create_timer(SAMPLE_DT, self._sample)
@@ -134,15 +133,14 @@ class RunLogger:
     def _sample(self):
         p, o, c = self.pose(), self.pose('odom'), self._cur
         v, w = self._cmd
-        wp = c['wp'] if c else {}
+        wp, label = (c['wp'], c['label']) if c else ({}, '')
 
         def cols(q):
             return [f'{a:.3f}' for a in q] if q else ['', '', '']
-        self._csv.writerow([f'{time.monotonic() - self._t0:.2f}', c['label'] if c else '',
+        self._rows.put([f'{time.monotonic() - self._t0:.2f}', label,
                             wp.get('x', ''), wp.get('y', ''), wp.get('yaw', ''),
-                            *cols(p), f'{v:.3f}', f'{w:.3f}', *cols(o), *self._amcl_std])
-        self._file.flush()   # keep the log even if the run is killed with Ctrl+C
-        self._check_jump(p, o, v, w, c['label'] if c else '-')
+                            *cols(p), f'{v:.3f}', f'{w:.3f}', *cols(o), *self._amcl_std, *self._wheel])
+        self._check_jump(p, o, v, w, label or '-')
         if c is None or p is None:
             return
         if c['last'] is not None:
@@ -175,7 +173,15 @@ class RunLogger:
             self._log.warn(f'JUMP position at {label}: map {d_map:.2f} m, odom {d_odom:.2f} m '
                            f'in {SAMPLE_DT}s (cmd v {v:.2f}) -> {src}')
 
+    def _write_rows(self):
+        with open(self.path, 'w', newline='') as f:
+            out = csv.writer(f)
+            while (row := self._rows.get()) is not None:
+                out.writerow(row)
+                f.flush()   # keep the log even if the run is killed with Ctrl+C
+
     def close(self):
         self.end()
-        self._file.close()
+        self._rows.put(None)
+        self._writer.join(timeout=5.0)
         self._log.info(f'Run log saved: {self.path}')

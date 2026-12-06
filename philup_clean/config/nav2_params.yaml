@@ -19,11 +19,23 @@ controller_server:
       transform_tolerance: 0.1
       use_collision_detection: true
       max_allowed_time_to_collision_up_to_carrot: 1.0
+      # turn in place more gently (default 1.8 rad/s): fast spins slip the
+      # wheels and add heading error
+      rotate_to_heading_angular_vel: 0.8
+    # default is 0.5 m in 10 s, which a 0.1 m/s robot that turns in place often
+    # fails while working fine, starting a spin/backup recovery each time
+    progress_checker:
+      plugin: "nav2_controller::SimpleProgressChecker"
+      required_movement_radius: 0.2
+      movement_time_allowance: 20.0
     goal_checker_plugins: ["goal_checker"]
     goal_checker:
       plugin: "nav2_controller::SimpleGoalChecker"
       xy_goal_tolerance: 0.10
-      yaw_goal_tolerance: 0.50
+      # any heading counts as arrived: waypoints are points to sweep through,
+      # so don't spin to a goal heading and then spin again to face the next one.
+      # The adapter squares up to the ramp heading itself before climbing.
+      yaw_goal_tolerance: 3.14
       stateful: true
 local_costmap:
   local_costmap:
@@ -37,7 +49,7 @@ local_costmap:
       width: 3
       height: 3
       resolution: 0.05
-      robot_radius: 0.17
+      robot_radius: 0.20   # 11 in square: corners reach 0.20 m
       plugins: ["obstacle_layer", "inflation_layer"]
       obstacle_layer:
         plugin: nav2_costmap_2d::ObstacleLayer
@@ -45,6 +57,7 @@ local_costmap:
         scan:
           topic: /scan
           max_obstacle_height: 2.0
+          obstacle_min_range: 0.25   # ignore the robot's own body / rear camera mount
           clearing: true
           marking: true
           data_type: LaserScan
@@ -61,7 +74,7 @@ global_costmap:
       robot_base_frame: base_link
       update_frequency: 1.0
       publish_frequency: 1.0
-      robot_radius: 0.17
+      robot_radius: 0.20   # 11 in square: corners reach 0.20 m
       resolution: 0.05
       plugins: ["static_layer", "obstacle_layer", "inflation_layer"]
       static_layer:
@@ -73,6 +86,7 @@ global_costmap:
         scan:
           topic: /scan
           max_obstacle_height: 2.0
+          obstacle_min_range: 0.25   # ignore the robot's own body / rear camera mount
           clearing: true
           marking: true
           data_type: LaserScan

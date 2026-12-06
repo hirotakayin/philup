@@ -6,6 +6,41 @@ Everything below was written and checked on a laptop **without** a robot. It's s
 
 ---
 
+## Next: what to test on the next run (as of Dec 5)
+
+**Already on the robot** (deployed and built):
+- the board-yaw heading (driver)
+- the even route split, with up to 4 returns (`interim_returns`), and returning to the same waypoint after a drop-off
+- the heading reset after each drop-off (saved heading plus the turn since the top of the ramp)
+- the Nav2 changes: any arrival heading counts, a 0.2 m in 20 s progress check, slower spins in place, `robot_radius 0.20`
+- yeehaw's climb retry at 9°, roll-down at 8°
+- the lidar ignoring returns closer than 0.25 m
+- the run logger writing from a background thread, plus the wheel diagnostics
+
+**Robot settings:**
+- `ROS_LOG_DIR=/dev/shm/roslog` is set in `~/.bashrc`.
+- The CPU `performance` setting resets on every boot, so run it again (README, Debugging a cleaning run).
+
+**Next run: check these**
+- [ ] Do the run with the freeze fixes applied. Afterwards, compare the logger freezes (gaps over 1 s in the CSV) and Nav2's `Control loop missed its desired rate` count with the last runs: 3–5 freezes and 2–10 missed-rate warnings.
+- [ ] **Wheel diagnostics** (new CSV columns `tgt_l/r`, `meas_l/r`, `pwm_l/r`, `drv_dt`). On carpet, the robot only achieved about 40% of the turn rate Nav2 asked for while driving, against 89% when turning in place. That causes the wiggle, overshoot, and occasional spin back to the path. Check:
+  - how long `meas_r - meas_l` takes to follow `tgt_r - tgt_l` when steering. About 0.5 s or more means the wheel speed control is too weak for carpet.
+  - whether `meas_*` jumps around while `tgt_*` is steady. That means the speed measurement is noisy.
+  - how often `drv_dt` is well over 0.05 s. That means the driver loop is late.
+- [ ] **Right wall:** tape-measure the room's left-to-right width and compare it with the map. If the map is more than 5–10 cm off, remap slowly.
+
+**Proposed fixes, waiting on the results above** (not built yet):
+- **Driver:**
+  - Feed-forward plus a minimum push (power based on the target speed straight away, plus enough to break the carpet's grip), with the PI only fine-tuning.
+  - Measure wheel speed using the real loop time, not the 0.1 s cap.
+  - Optionally ramp speed changes at about 0.5 m/s².
+- **Nav2:** `rotate_to_heading_min_angle: 0.35` (20°, default 45°), so it finishes a turn before driving off.
+- **Planner:** run with `-p obstacle_clearance:=0.4`, to keep waypoints further from walls.
+- **Hardware:** replace the SD card with an A2-rated card, or boot from a USB 3 SSD. The real fix for the freezes.
+- **Optional:** start the run from the top of the ramp, to remove placement error at the start.
+
+---
+
 ## 0b. New (branch `interim-return`): empty the bin halfway through
 
 **What it does:** the planner inserts a trip home halfway through the route (`interim_returns`, default 1). The waypoint adapter drives the route in legs. At each mid-route drop-off it navigates home, runs yeehaw, **reverses back to the start of the climb**, re-publishes the home pose to AMCL, and continues with the next leg.
@@ -65,7 +100,7 @@ This was tested on a laptop with the old map in the repo, using stubbed ROS. It 
 - [ ] Measure the real ramp: the distance from the robot's centre at home to the ramp's near edge, plus the ramp's length and width. Rerun the planner with `-p ramp_gap:=... -p ramp_length:=... -p ramp_width:=...` (see README step 3).
 - [ ] Preview the route. The filled red box should cover the real ramp, and the route should leave home sideways.
 - [ ] Restart Nav2. Check that it prints `[nav.launch] using map: .../map_keepout.yaml`.
-- [ ] Watch the first run closely. If Nav2 refuses the final home goal, the box is too close to home: increase `ramp_gap`. The robot's radius is 0.17 m.
+- [ ] Watch the first run closely. If Nav2 refuses the final home goal, the box is too close to home: increase `ramp_gap`. Nav2 now treats the robot as a 0.20 m radius.
 - [ ] Possible side effect: the localization (AMCL) now also "sees" the painted ramp as a wall in its map. Watch for worse localization near home.
 
 ---
@@ -198,7 +233,7 @@ Every 10 s it fetches the newest CSV and redraws `$HOME\waypoint_test\live_plot.
 - "Stuck" means the default progress checker, which isn't configured in the repo: the robot must move 0.5 m within 10 s.
 - After the retries run out, the waypoint is skipped (`stop_on_failure: false`), and the adapter logs `Nav2 skipped route #[...]`.
 - Yeehaw has its own separate wall recovery, sent straight on `/cmd_vel`: back 1.0 s, then forward 0.8 s.
-- [ ] The recovery spin may cause some of the in-place 360s. Compare adapter `SPIN` lines with "Running spin" / "Running backup" in the Nav2 terminal. If they line up, consider adding a `progress_checker` with a smaller `required_movement_radius`, or a custom behavior tree without spin.
+- [x] Recovery spins were behind some of the 360s. A gentler `progress_checker` (0.2 m in 20 s) now cut the "Failed to make progress" count from 11 to 0–1 per run.
 
 ---
 
@@ -206,4 +241,4 @@ Every 10 s it fetches the newest CSV and redraws `$HOME\waypoint_test\live_plot.
 
 - [ ] **Password in the repo:** [`philup_ui.py`](philup_ui.py) has the robot password in `DEFAULT_PASSWORD`, and the GitHub repo may be public. Remove it and change the robot's password.
 - [ ] **Route preview anti-aliasing** (from the team's notes): [`tools/plot_waypoints.py`](tools/plot_waypoints.py) draws pixel-sharp lines. Add smoothing if the plots need to look nicer.
-- [ ] **Push:** all changes are committed locally on branches `victordec4` and `interim-return` (built on top of it), but pushing to `MerylCode/philup` failed with 403. Get collaborator access, or push to a fork and open a PR.
+- [ ] **Push:** `victordec4` and `interim-return` are pushed to the fork `hirotakayin/philup`. The later changes (board yaw, route split, Nav2 tuning, wheel diagnostics, docs) are uncommitted. Commit them, push to the fork, and open a PR to `MerylCode/philup`.

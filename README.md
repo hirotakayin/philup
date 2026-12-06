@@ -166,10 +166,10 @@ ros2 run philup_clean record_ramp save $HOME/ros2_ws/src/philup_clean/map/ramp_p
 `record_ramp` waits for you. Press **Enter** while the robot is sitting still on the ramp.
 
 ```bash
-ros2 run nav2_map_server map_saver_cli -f ~/ros2_ws/src/philup_clean/map/map --ros-args -p free_thresh_default:=0.196
+ros2 run nav2_map_server map_saver_cli -f ~/ros2_ws/src/philup_clean/map/map --ros-args -p free_thresh_default:=0.196 -p save_map_timeout:=10.0
 ```
 
-If the map save fails or times out, run it again.
+`save_map_timeout` gives the Pi 10 s to send the map; the default 2 s often fails with `Failed to spin map subscription`. If it still fails, run it again.
 
 Now **stop SLAM (B) and teleop (C) with Ctrl+C.** Leave bring-up (A) running.
 
@@ -195,7 +195,7 @@ It should report the number of waypoints it saved. `obstacle_clearance` sets how
 
 For example: `... -p ramp_gap:=0.35 -p ramp_length:=0.7 -p ramp_width:=0.5`.
 
-**Mid-route emptying.** By default, the planner adds **one trip home to empty the bin halfway through the route**. It splits the route at a row boundary near the middle **by distance driven**, choosing the row end closest to home. The sweep starts in the corner nearest home, and free runs shorter than `min_segment_length` (default 0.25 m) are skipped, so slivers along walls don't add back-and-forth hops. At that point the robot goes home through the exit point, runs the drop-off, reverses back to home, re-localizes, and carries on. Set the number of trips with `-p interim_returns:=N`. `0` means it only empties at the end, as before.
+**Mid-route emptying.** By default, the planner adds **one trip home to empty the bin halfway through the route**. It splits the route into parts of roughly equal length **in metres driven**, counting the trips home and back. A break can fall partway along a row: the robot comes back to the same waypoint and finishes that row, so nothing is skipped. The sweep starts in the corner nearest home, and free runs shorter than `min_segment_length` (default 0.25 m) are skipped, so slivers along walls don't add back-and-forth hops. At that point the robot goes home through the exit point, runs the drop-off, reverses back to home, re-localizes, and carries on. Set the number of trips by adding `-p interim_returns:=N` to the planner command, for example `-p interim_returns:=3` (2–4 is typical). `0` means it only empties at the end, as before. Each part gets its own colour in the preview.
 
 ---
 
@@ -320,7 +320,7 @@ Waypoints with more than 300° of turning are logged as warnings starting with `
 - **`JUMP` warnings** when the heading or position changes faster than the robot was commanded to move. Each says whether the jump came from **odometry** (the gyro or the wheels, via the driver) or from an **AMCL correction**.
 - **`At ramp: ... off by X deg`** just before every drop-off. Nav2 counts the robot as arrived anywhere within ±28.6° (`yaw_goal_tolerance: 0.5`), and yeehaw climbs along whatever heading it starts at. If Nav2 skipped any waypoints, the adapter says so at the end of the leg.
 
-Each run also writes a 10 Hz trace to `~/philup_logs/run_<date>_<time>.csv` on the robot, with the target, the robot's map pose and the velocity commands. To draw the path the robot actually drove on top of the plan, run this on your laptop:
+Each run also writes a 10 Hz trace to `~/philup_logs/run_<date>_<time>.csv` on the robot, with the target, the robot's map pose and the velocity commands. It also records each wheel's target speed, measured speed and motor power, and the driver's loop time (`tgt_l/r`, `meas_l/r`, `pwm_l/r`, `drv_dt`), from the driver's `/wheel_debug` topic. To draw the path the robot actually drove on top of the plan, run this on your laptop:
 
 ```powershell
 scp "philup@philup.wifi.local.cmu.edu:philup_logs/run_*.csv" .
@@ -345,9 +345,18 @@ ssh-keygen
 type $HOME\.ssh\id_ed25519.pub | ssh philup@philup.wifi.local.cmu.edu "mkdir -p ~/.ssh && cat >> ~/.ssh/authorized_keys"
 ```
 
+**Pi freezes.** The SD card writes very slowly (about 3 s per write), which stalls any node that writes. Before a run, keep ROS logs in RAM and the CPU at full speed:
+
+```bash
+grep -q ROS_LOG_DIR ~/.bashrc || echo 'export ROS_LOG_DIR=/dev/shm/roslog' >> ~/.bashrc   # once; then open new terminals
+echo performance | sudo tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor        # after every boot
+```
+
+ROS logs in RAM are lost on reboot. Copy them off first if you need them.
+
 **If you Ctrl+C the adapter mid-run,** the CSV is still saved up to that moment. Nav2 keeps driving to its current goal, though, so stop Nav2 too (see "Stop" above).
 
-**When the robot gets stuck,** Nav2 retries on its own. If the robot makes less than 0.5 m of progress in 10 s, Nav2 clears its costmaps, spins 90°, waits 5 s, and backs up 0.30 m, retrying up to 6 times. After that it skips the waypoint. This spin can look like the "360s", so check the Nav2 terminal for `Running spin` / `Running backup`. Details are in HANDOFF.md section 4b.
+**When the robot gets stuck,** Nav2 retries on its own. If the robot makes less than 0.2 m of progress in 20 s, Nav2 clears its costmaps, spins 90°, waits 5 s, and backs up 0.30 m, retrying up to 6 times. After that it skips the waypoint. This spin can look like the "360s", so check the Nav2 terminal for `Running spin` / `Running backup`. Details are in HANDOFF.md section 4b.
 
 ---
 
@@ -401,9 +410,16 @@ With the script installed, `philup eyes <pattern>` does both steps: it starts th
 |---|---|
 | Teleop runs but the robot doesn't move | Run `ros2 topic info /cmd_vel -v`. **Publisher count 0** means the teleop terminal is missing the environment line from step 0 (`ROS_DOMAIN_ID=3`). **No `yahboom_driver` subscriber** means the driver failed: check terminal A, and the motor board's power and USB. |
 | Robot twitches when you press `q`/`z` | Press `k` first (see step 2). |
+| SSH times out after turning the robot on | It takes several minutes to boot (about 7.5 min; see HANDOFF.md). Wait, then try again. |
+| `servo_close` warns `Nothing is listening on /ramp_servo` | Bring-up isn't running. Start bring-up (terminal A) first, then `servo_close`. |
+| SLAM never prints `Registering sensor: [Custom Described Lidar]` | It has no scans or odometry. Check that bring-up is running: `ros2 topic hz /scan` and `ros2 topic hz /odom`. |
+| Map is smeared or doubled after turns | The heading is wrong. Turn the robot left by hand while watching `ros2 topic echo /odom --field pose.pose.orientation`: `z` must go **up**. If the heading moves the wrong way or drifts, fix the driver, then remap. Don't lift the robot or walk in front of the lidar while mapping. |
+| Map save fails with `Failed to spin map subscription` | The map didn't arrive within the timeout. Use the step 2 command, which has `save_map_timeout:=10.0`. If it still fails, run `ros2 topic info /map`: **Publisher count 0** means SLAM isn't running or this terminal is missing `ROS_DOMAIN_ID=3`. |
 | `record_ramp: command not found` | Prefix it: `ros2 run philup_clean record_ramp ...`. The same applies to every node. |
 | `ValueError: Set ramp_file ...` from the planner | The command got cut off when pasting. Paste the one-line version from step 3. |
-| Map save hangs or fails | Make sure SLAM is still running and that terminal D has `ROS_DOMAIN_ID=3`. Then run it again. |
 | `waypoint_adapter` prints `Goal rejected`, or `ros2 lifecycle get /planner_server` hangs | Nav2 hasn't finished starting. The planner waits for the robot's map position, which only exists after `record_ramp initialize`, and the navigator nodes wait behind it. Put the robot at home and run `initialize`. Check that `planner_server`, `bt_navigator` and `waypoint_follower` are `active [3]` before starting the adapter. **Stop the adapter right away**: older versions run the ramp drop-off even when Nav2 rejected the goals. |
+| Nav2 nodes stuck at `unconfigured [1]` or `inactive [2]` | Nav2 gave up starting because `initialize` came too late. Stop Nav2, start it again, and run `record_ramp initialize` straight away. |
+| A code change has no effect on the robot | The file was copied to `src/` but not built. Run `colcon build --packages-select <package>` on the robot, then restart that node. Config `.yaml` files don't need a rebuild, just a restart. |
+| `scp` says `No such file or directory` for a local file | Run it from this repo's folder (`cd $HOME\OneDrive\Desktop\philup`), or give the full path. |
 | Eyes don't change | Check that the eyes terminal printed `Eyes ready` and that the publishing terminal has `ROS_DOMAIN_ID=3`. If the eyes node was started with a plain `sudo ros2 run ...`, it's on the wrong domain. Restart it with the command in [Eye LEDs](#eye-leds). |
 | Nodes can't see each other at all | Run `ros2 daemon stop && ros2 daemon start`, and recheck `echo $ROS_DOMAIN_ID` in every terminal. |
